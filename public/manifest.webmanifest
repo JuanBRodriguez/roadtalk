@@ -1,0 +1,41 @@
+{
+  "name": "RoadTalk — Coach de Inglés Manos Libres",
+  "short_name": "RoadTalk",
+  "description": "Practica y aprende inglés conversando con Gemini en tiempo real mientras manejas.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0e1113",
+  "theme_color": "#0e1113",
+  "lang": "es",
+  "categories": ["education", "productivity"],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Conversación libre",
+      "short_name": "Charla libre",
+      "description": "Inicia una conversación de inglés manos libres",
+      "url": "./?mode=free"
+    },
+    {
+      "name": "Roleplay rápido",
+      "short_name": "Roleplay",
+      "description": "Practica una situación real mientras manejas",
+      "url": "./?mode=roleplay"
+    }
+  ]
+}

@@ -1,0 +1,226 @@
+import { DEFAULT_LIVE_MODELS, DEFAULT_STANDARD_MODELS } from './config.js';
+
+/**
+ * Keep the phone screen awake during hands-free driving sessions.
+ */
+export class WakeLockManager {
+  constructor() {
+    this.sentinel = null;
+    this.active = false;
+    this._onVisibilityChange = this._handleVisibilityChange.bind(this);
+  }
+
+  async enable() {
+    this.active = true;
+    document.addEventListener('visibilitychange', this._onVisibilityChange);
+    return this._request();
+  }
+
+  async _request() {
+    if (!('wakeLock' in navigator)) return false;
+    try {
+      this.sentinel = await navigator.wakeLock.request('screen');
+      this.sentinel.addEventListener('release', () => {
+        this.sentinel = null;
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async _handleVisibilityChange() {
+    if (this.active && document.visibilityState === 'visible' && !this.sentinel) {
+      await this._request();
+    }
+  }
+
+  async disable() {
+    this.active = false;
+    document.removeEventListener('visibilitychange', this._onVisibilityChange);
+    if (this.sentinel) {
+      try {
+        await this.sentinel.release();
+      } catch {}
+      this.sentinel = null;
+    }
+  }
+}
+
+/**
+ * Connect steering wheel / car Bluetooth media buttons to hands-free actions.
+ */
+export function setupMediaSession({ onTogglePause, onRepeatSlower, onEndTrip, title }) {
+  if (!('mediaSession' in navigator)) return;
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: title || 'RoadTalk — Sesión de Inglés',
+      artist: 'Gemini Coach Manos Libres',
+      album: 'Práctica en ruta',
+      artwork: [
+        { src: './icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+        { src: './icons/icon-512.png', sizes: '512x512', type: 'image/png' },
+      ],
+    });
+    navigator.mediaSession.playbackState = 'playing';
+    navigator.mediaSession.setActionHandler('play', () => onTogglePause?.(false));
+    navigator.mediaSession.setActionHandler('pause', () => onTogglePause?.(true));
+    navigator.mediaSession.setActionHandler('previoustrack', () => onRepeatSlower?.());
+    navigator.mediaSession.setActionHandler('nexttrack', () => onRepeatSlower?.());
+    navigator.mediaSession.setActionHandler('stop', () => onEndTrip?.());
+  } catch {
+    // Some browsers throw on unsupported actions; safe to ignore
+  }
+}
+
+export function clearMediaSession() {
+  if (!('mediaSession' in navigator)) return;
+  try {
+    navigator.mediaSession.playbackState = 'none';
+    ['play', 'pause', 'previoustrack', 'nexttrack', 'stop'].forEach((action) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, null);
+      } catch {}
+    });
+  } catch {}
+}
+
+/**
+ * Play an English phrase aloud when reviewing post-drive corrections or vocabulary.
+ */
+export function speakEnglishSample(text, rate = 0.9) {
+  if (!('speechSynthesis' in window) || !text) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = 'en-US';
+    utter.rate = rate;
+    const voices = window.speechSynthesis.getVoices();
+    const preferred =
+      voices.find((v) => v.lang.startsWith('en-US') && /natural|google|samantha|aria/i.test(v.name)) ||
+      voices.find((v) => v.lang.startsWith('en'));
+    if (preferred) utter.voice = preferred;
+    window.speechSynthesis.speak(utter);
+  } catch {}
+}
+
+/**
+ * Discover available Live (bidiGenerateContent) and Standard (generateContent) models
+ * using the user's Gemini API key.
+ */
+export async function testAndDiscoverGeminiModels(apiKey) {
+  const cleanKey = (apiKey || '').trim();
+  if (!cleanKey) {
+    throw new Error('Ingresa tu API Key de Google AI Studio primero.');
+  }
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(cleanKey)}&pageSize=100`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const errJson = await res.json();
+      detail = errJson?.error?.message || detail;
+    } catch {}
+    throw new Error(`No se pudo validar la clave: ${detail}`);
+  }
+
+  const data = await res.json();
+  const models = Array.isArray(data.models) ? data.models : [];
+
+  const liveModels = models
+    .filter((m) => (m.supportedGenerationMethods || []).includes('bidiGenerateContent'))
+    .map((m) => m.name.replace(/^models\//, ''))
+    .filter((id) => !id.includes('embedding'));
+
+  const standardModels = models
+    .filter(
+      (m) =>
+        (m.supportedGenerationMethods || []).includes('generateContent') &&
+        /gemini/i.test(m.name) &&
+        !/image|tts|robotics|embedding|vision|audio/i.test(m.name)
+    )
+    .map((m) => m.name.replace(/^models\//, ''));
+
+  // Sort preferred models to top
+  const rankLive = (id) => {
+    if (id.includes('native-audio')) return 0;
+    if (id.includes('live')) return 1;
+    return 2;
+  };
+  liveModels.sort((a, b) => rankLive(a) - rankLive(b) || b.localeCompare(a));
+
+  const rankStd = (id) => {
+    if (id === 'gemini-2.5-flash') return 0;
+    if (id.includes('flash') && !id.includes('lite')) return 1;
+    if (id.includes('flash')) return 2;
+    return 3;
+  };
+  standardModels.sort((a, b) => rankStd(a) - rankStd(b) || b.localeCompare(a));
+
+  return {
+    liveModels: liveModels.length ? liveModels : DEFAULT_LIVE_MODELS,
+    standardModels: standardModels.length ? standardModels : DEFAULT_STANDARD_MODELS,
+    totalCount: models.length,
+  };
+}
+
+export function formatDuration(seconds) {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+export function formatTripDate(iso) {
+  try {
+    const d = new Date(iso);
+    return d.toLocaleDateString('es-ES', {
+      day: 'numeric',
+      month: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+export function exportTripAsMarkdown(trip) {
+  const r = trip.report || {};
+  const lines = [
+    `# RoadTalk — Resumen de Viaje (${formatTripDate(trip.createdAt)})`,
+    '',
+    `- **Modo:** ${trip.modeLabel}`,
+    `- **Nivel:** ${trip.level}`,
+    `- **Duración:** ${formatDuration(trip.durationSec)}`,
+    `- **Puntaje estimado:** ${r.overallScore ?? '—'}/100 (${r.levelEstimate || trip.level})`,
+    '',
+    '## Lo que hiciste bien',
+    r.praise || '',
+    '',
+    '## Resumen del trayecto',
+    r.summary || '',
+    '',
+    '## Correcciones clave',
+    ...(r.corrections || []).map(
+      (c) => `- **Dijiste:** "${c.original}" → **Mejor:** "${c.improved}" (${c.category || 'Mejora'}: ${c.explanation})`
+    ),
+    '',
+    '## Vocabulario nuevo',
+    ...(r.vocabulary || []).map(
+      (v) => `- **${v.term}** (${v.translation}): *${v.example}*`
+    ),
+    '',
+    '## Próximo reto',
+    r.nextChallenge || '',
+  ];
+
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `roadtalk-viaje-${trip.id}.md`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

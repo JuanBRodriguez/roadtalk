@@ -1,0 +1,1466 @@
+import {
+  PRACTICE_MODES,
+  CEFR_LEVELS,
+  ROLEPLAY_SCENARIOS,
+  SHADOWING_TOPICS,
+  SPANISH_HELP_OPTIONS,
+  CORRECTION_STYLES,
+  PACE_OPTIONS,
+  ENGINE_OPTIONS,
+  GEMINI_VOICES,
+  DEFAULT_LIVE_MODELS,
+  DEFAULT_STANDARD_MODELS,
+} from './config.js';
+import {
+  loadSettings,
+  saveSettings,
+  loadTrips,
+  saveTrip,
+  deleteTrip,
+  loadVocab,
+  toggleVocabItem,
+  isVocabSaved,
+  computeStats,
+} from './storage.js';
+import {
+  WakeLockManager,
+  setupMediaSession,
+  clearMediaSession,
+  speakEnglishSample,
+  testAndDiscoverGeminiModels,
+  formatDuration,
+  formatTripDate,
+  exportTripAsMarkdown,
+} from './drive-utils.js';
+import { GeminiLiveEngine } from './gemini-live.js';
+import { GeminiStandardEngine } from './gemini-standard.js';
+import { DemoCoachEngine } from './demo-engine.js';
+import { generatePostDriveReport } from './summary-generator.js';
+import { CockpitVisualizer } from './visualizer.js';
+import { ICONS } from './icons.js';
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export class RoadTalkApp {
+  constructor(root) {
+    this.root = root;
+    this.settings = loadSettings();
+    this.trips = loadTrips();
+    this.vocab = loadVocab();
+
+    this.view = 'setup'; // 'setup' | 'history' | 'drive' | 'summary'
+    this.historyTab = 'trips'; // 'trips' | 'vocab'
+    this.settingsOpen = false;
+    this.settingsTestState = null; // { status: 'loading'|'ok'|'err', message }
+
+    // Active drive session state
+    this.engine = null;
+    this.activeEngineType = 'live';
+    this.visualizer = null;
+    this.wakeLock = new WakeLockManager();
+    this.wakeLockActive = false;
+    this.driveTimer = null;
+    this.driveStartMs = 0;
+    this.driveElapsedSec = 0;
+    this.driveState = 'idle'; // connecting | listening | speaking | thinking | paused
+    this.driveStateLabel = 'Preparando...';
+    this.driveCaption = { role: 'ai', text: 'Conectando con tu coach de inglés...' };
+    this.driveError = null;
+    this.driveCanFallback = false;
+    this.parkedDrawerOpen = false;
+    this.transcript = [];
+
+    // Summary view state
+    this.summaryLoading = false;
+    this.activeTrip = null;
+
+    // PWA install prompt
+    this.deferredInstallPrompt = null;
+
+    this._applyTheme();
+    this._readUrlShortcut();
+    this._bindInstallPrompt();
+  }
+
+  _applyTheme() {
+    document.documentElement.setAttribute('data-theme', this.settings.theme || 'dark');
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', this.settings.theme === 'light' ? '#f3f2ed' : '#0e1113');
+    }
+  }
+
+  _readUrlShortcut() {
+    const params = new URLSearchParams(window.location.search);
+    const mode = params.get('mode');
+    if (mode && PRACTICE_MODES.some((m) => m.id === mode)) {
+      this.settings.mode = mode;
+      saveSettings(this.settings);
+    }
+  }
+
+  _bindInstallPrompt() {
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      this.deferredInstallPrompt = e;
+      if (this.view !== 'drive') this.render();
+    });
+  }
+
+  updateSetting(key, value, rerender = true) {
+    this.settings = { ...this.settings, [key]: value };
+    saveSettings(this.settings);
+    if (key === 'theme') this._applyTheme();
+    if (rerender) this.render();
+  }
+
+  getModeLabel(modeId = this.settings.mode) {
+    const m = PRACTICE_MODES.find((x) => x.id === modeId);
+    if (!m) return 'Práctica';
+    if (modeId === 'roleplay') {
+      const sc = ROLEPLAY_SCENARIOS.find((s) => s.id === this.settings.scenario);
+      return sc && sc.id !== 'custom' ? `Roleplay · ${sc.label}` : 'Roleplay personalizado';
+    }
+    return m.title;
+  }
+
+  /* ============================================================
+     SESSION LIFECYCLE
+     ============================================================ */
+  async startDrive(forceEngine = null) {
+    let targetEngine = forceEngine || this.settings.engine;
+
+    // If user hasn't entered an API key yet and didn't choose Demo, open settings with helpful guidance
+    if (targetEngine !== 'demo' && !this.settings.apiKey.trim()) {
+      this.settingsOpen = true;
+      this.settingsTestState = {
+        status: 'err',
+        message:
+          'Pega tu Gemini API Key gratuita para hablar con Gemini, o selecciona "Demo sin clave" para probar la cabina ahora mismo.',
+      };
+      this.render();
+      return;
+    }
+
+    this._teardownSession(false);
+
+    this.activeEngineType = targetEngine;
+    this.transcript = [];
+    this.driveStartMs = Date.now();
+    this.driveElapsedSec = 0;
+    this.driveState = 'connecting';
+    this.driveStateLabel =
+      targetEngine === 'live'
+        ? 'Conectando con Gemini Live...'
+        : targetEngine === 'standard'
+          ? 'Iniciando modo estándar...'
+          : 'Iniciando cabina demo...';
+    this.driveCaption = { role: 'ai', text: 'Mantén la vista en el camino. Tu coach está por saludarte.' };
+    this.driveError = null;
+    this.driveCanFallback = false;
+    this.parkedDrawerOpen = false;
+    this.view = 'drive';
+
+    const callbacks = {
+      onStateChange: (state, label) => {
+        this.driveState = state;
+        this.driveStateLabel = label;
+        this.visualizer?.setState(state);
+        this._patchCockpitLiveUI();
+      },
+      onCaption: (role, text) => {
+        this.driveCaption = { role, text };
+        this._patchCockpitLiveUI();
+      },
+      onTurn: (role, text) => {
+        if (!text?.trim()) return;
+        this.transcript.push({ role, text: text.trim(), at: Date.now() });
+        this._patchParkedTranscript();
+      },
+      onError: (message, meta = {}) => {
+        this.driveError = message;
+        this.driveCanFallback = Boolean(meta.canFallback && this.activeEngineType === 'live');
+        this._patchCockpitLiveUI();
+        if (this.driveCanFallback && this.settings.autoFallbackToStandard) {
+          this.switchToStandardFallback();
+        }
+      },
+    };
+
+    if (targetEngine === 'live') {
+      this.engine = new GeminiLiveEngine(this.settings, callbacks);
+    } else if (targetEngine === 'standard') {
+      this.engine = new GeminiStandardEngine(this.settings, callbacks);
+    } else {
+      this.engine = new DemoCoachEngine(this.settings, callbacks);
+    }
+
+    // Unlock audio synchronously within the tap gesture for mobile Safari/Chrome
+    this.engine.prepareGesture();
+
+    this.render();
+    this._mountVisualizer();
+
+    // Start screen wake lock + Bluetooth media session + timer
+    this.wakeLock.enable().then((ok) => {
+      this.wakeLockActive = ok;
+      this._patchCockpitLiveUI();
+    });
+
+    setupMediaSession({
+      title: `RoadTalk · ${this.getModeLabel()} (${this.settings.level})`,
+      onTogglePause: (pause) => this.togglePause(pause),
+      onRepeatSlower: () => this.triggerQuickCommand('repeat'),
+      onEndTrip: () => this.endDrive(),
+    });
+
+    this.driveTimer = setInterval(() => {
+      this.driveElapsedSec = Math.floor((Date.now() - this.driveStartMs) / 1000);
+      const timerEl = document.getElementById('cockpit-timer');
+      if (timerEl) timerEl.textContent = formatDuration(this.driveElapsedSec);
+    }, 1000);
+
+    try {
+      await this.engine.start();
+    } catch (err) {
+      this.driveError = err.message || 'No se pudo iniciar la sesión de voz.';
+      this.driveCanFallback = targetEngine === 'live' && Boolean(this.settings.apiKey.trim());
+      this.driveState = 'paused';
+      this.driveStateLabel = 'Conexión interrumpida';
+      this.visualizer?.setState('paused');
+      this._patchCockpitLiveUI();
+    }
+  }
+
+  async switchToStandardFallback() {
+    if (!this.settings.apiKey.trim()) return;
+    const savedTranscript = [...this.transcript];
+    if (this.engine) {
+      this.engine.stop();
+      this.engine = null;
+    }
+
+    this.activeEngineType = 'standard';
+    this.driveError = null;
+    this.driveCanFallback = false;
+    this.driveState = 'connecting';
+    this.driveStateLabel = 'Cambiando a Modo Estándar...';
+    this._patchCockpitLiveUI();
+
+    const callbacks = {
+      onStateChange: (state, label) => {
+        this.driveState = state;
+        this.driveStateLabel = label;
+        this.visualizer?.setState(state);
+        this._patchCockpitLiveUI();
+      },
+      onCaption: (role, text) => {
+        this.driveCaption = { role, text };
+        this._patchCockpitLiveUI();
+      },
+      onTurn: (role, text) => {
+        if (!text?.trim()) return;
+        this.transcript.push({ role, text: text.trim(), at: Date.now() });
+        this._patchParkedTranscript();
+      },
+      onError: (message) => {
+        this.driveError = message;
+        this.driveCanFallback = false;
+        this._patchCockpitLiveUI();
+      },
+    };
+
+    this.engine = new GeminiStandardEngine(this.settings, callbacks, savedTranscript);
+    this.engine.prepareGesture();
+    this._patchCockpitLiveUI();
+    try {
+      await this.engine.start();
+    } catch (err) {
+      this.driveError = err.message;
+      this._patchCockpitLiveUI();
+    }
+  }
+
+  togglePause(forceState = null) {
+    if (!this.engine) return;
+    const currentlyPaused = this.driveState === 'paused';
+    const nextPaused = forceState !== null ? forceState : !currentlyPaused;
+
+    // If AI is currently speaking and user taps center button, interrupt cleanly so driver can talk
+    if (!currentlyPaused && this.driveState === 'speaking' && forceState === null) {
+      this.engine.interrupt();
+      return;
+    }
+
+    this.engine.setPaused(nextPaused);
+    this.driveState = nextPaused ? 'paused' : 'listening';
+    this.driveStateLabel = nextPaused ? 'En pausa' : 'Escuchándote...';
+    this.visualizer?.setState(this.driveState);
+    this._patchCockpitLiveUI();
+  }
+
+  triggerQuickCommand(kind) {
+    if (!this.engine) return;
+    if (this.driveState === 'paused') {
+      this.togglePause(false);
+    }
+    if (kind === 'repeat') {
+      this.engine.sendTextCommand(
+        'Please repeat your last sentence much more slowly and clearly.',
+        false
+      );
+    } else if (kind === 'spanish') {
+      this.engine.sendTextCommand(
+        'Explain your last phrase very briefly in Spanish in one sentence, then give me a short prompt in English so I can continue.',
+        false
+      );
+    }
+  }
+
+  async endDrive() {
+    const durationSec = Math.max(
+      1,
+      this.driveStartMs ? Math.floor((Date.now() - this.driveStartMs) / 1000) : this.driveElapsedSec
+    );
+    const transcriptSnapshot = [...this.transcript];
+    const modeLabel = this.getModeLabel();
+    const usedEngine = this.activeEngineType;
+
+    this._teardownSession(true);
+
+    this.view = 'summary';
+    this.summaryLoading = true;
+    this.activeTrip = null;
+    this.render();
+
+    const report = await generatePostDriveReport(transcriptSnapshot, this.settings, durationSec);
+    const trip = {
+      id: `trip-${Date.now()}`,
+      createdAt: new Date().toISOString(),
+      mode: this.settings.mode,
+      modeLabel,
+      level: this.settings.level,
+      engine: usedEngine,
+      durationSec,
+      turnCount: transcriptSnapshot.filter((t) => t.role === 'user').length,
+      transcript: transcriptSnapshot,
+      report,
+    };
+
+    this.trips = saveTrip(trip);
+    this.activeTrip = trip;
+    this.summaryLoading = false;
+    this.render();
+  }
+
+  _teardownSession(releaseWakeLock = true) {
+    if (this.driveTimer) {
+      clearInterval(this.driveTimer);
+      this.driveTimer = null;
+    }
+    if (this.visualizer) {
+      this.visualizer.stop();
+      this.visualizer = null;
+    }
+    if (this.engine) {
+      this.engine.stop();
+      this.engine = null;
+    }
+    clearMediaSession();
+    if (releaseWakeLock) {
+      this.wakeLock.disable();
+      this.wakeLockActive = false;
+    }
+  }
+
+  _mountVisualizer() {
+    const canvas = document.getElementById('cockpit-canvas');
+    if (!canvas) return;
+    this.visualizer?.stop();
+    this.visualizer = new CockpitVisualizer(
+      canvas,
+      () => (this.engine ? this.engine.getEnergy() : { source: 'idle', level: 0 }),
+      () => this.settings.theme
+    );
+    this.visualizer.setState(this.driveState);
+    this.visualizer.start();
+  }
+
+  _patchCockpitLiveUI() {
+    if (this.view !== 'drive') return;
+
+    const stateEl = document.getElementById('cockpit-state-label');
+    if (stateEl) {
+      stateEl.className = `cockpit-state-label ${this.driveState}`;
+      stateEl.textContent = this.driveStateLabel;
+    }
+
+    const engineBadge = document.getElementById('cockpit-engine-badge');
+    if (engineBadge) {
+      engineBadge.className = `mono-badge ${this.activeEngineType}`;
+      engineBadge.textContent =
+        this.activeEngineType === 'live'
+          ? 'LIVE'
+          : this.activeEngineType === 'standard'
+            ? 'ESTÁNDAR'
+            : 'DEMO';
+    }
+
+    const wakeEl = document.getElementById('cockpit-wake-badge');
+    if (wakeEl) {
+      wakeEl.style.display = this.wakeLockActive ? 'inline-flex' : 'none';
+    }
+
+    const captionWrap = document.getElementById('cockpit-caption-box');
+    if (captionWrap) {
+      if (this.settings.hideSubtitlesWhileDriving) {
+        captionWrap.innerHTML = `<div class="caption-hidden-note">Subtítulos ocultos para máxima concentración en el camino</div>`;
+      } else {
+        captionWrap.innerHTML = `
+          <div class="caption-speaker">${this.driveCaption.role === 'user' ? 'Tú' : 'RoadTalk Coach'}</div>
+          <div class="caption-text">${esc(this.driveCaption.text)}</div>
+        `;
+      }
+    }
+
+    const centerBtn = document.getElementById('btn-center-mic');
+    if (centerBtn) {
+      const isPaused = this.driveState === 'paused';
+      const isSpeaking = this.driveState === 'speaking';
+      centerBtn.className = `drive-center-btn ${isPaused ? 'paused' : ''}`;
+      centerBtn.innerHTML = isPaused
+        ? `${ICONS.play}<span>Reanudar</span>`
+        : isSpeaking
+          ? `${ICONS.mic}<span>Hablar</span>`
+          : `${ICONS.pause}<span>Pausar</span>`;
+    }
+
+    const alertSlot = document.getElementById('cockpit-alert-slot');
+    if (alertSlot) {
+      if (this.driveError) {
+        alertSlot.innerHTML = `
+          <div class="cockpit-alert">
+            <div>${esc(this.driveError)}</div>
+            ${
+              this.driveCanFallback
+                ? `<button id="btn-switch-standard" class="btn-fallback">Cambiar a Modo Estándar ahora</button>`
+                : ''
+            }
+          </div>
+        `;
+        document.getElementById('btn-switch-standard')?.addEventListener('click', () => {
+          this.switchToStandardFallback();
+        });
+      } else {
+        alertSlot.innerHTML = '';
+      }
+    }
+  }
+
+  _patchParkedTranscript() {
+    const listEl = document.getElementById('parked-transcript-list');
+    if (!listEl) return;
+    if (!this.transcript.length) {
+      listEl.innerHTML = `<div class="field-help">Aquí aparecerá la conversación en curso.</div>`;
+      return;
+    }
+    listEl.innerHTML = this.transcript
+      .map(
+        (m) => `
+        <div class="msg-row ${m.role}">
+          <strong>${m.role === 'user' ? 'Tú' : 'Coach'}:</strong> ${esc(m.text)}
+        </div>`
+      )
+      .join('');
+    listEl.scrollTop = listEl.scrollHeight;
+  }
+
+  /* ============================================================
+     RENDERING
+     ============================================================ */
+  render() {
+    if (this.view === 'drive') {
+      this.root.innerHTML = this._renderDriveCockpit();
+      this._bindDriveEvents();
+      this._patchCockpitLiveUI();
+      this._patchParkedTranscript();
+      return;
+    }
+
+    this.root.innerHTML = `
+      ${this._renderTopBar()}
+      ${this.view !== 'summary' ? this._renderNavBar() : ''}
+      <main class="page-content">
+        ${
+          this.view === 'setup'
+            ? this._renderSetupView()
+            : this.view === 'history'
+              ? this._renderHistoryView()
+              : this._renderSummaryView()
+        }
+      </main>
+      ${this.view === 'setup' ? this._renderStartDock() : ''}
+      ${this.settingsOpen ? this._renderSettingsModal() : ''}
+    `;
+
+    this._bindGlobalEvents();
+    if (this.view === 'setup') this._bindSetupEvents();
+    if (this.view === 'history') this._bindHistoryEvents();
+    if (this.view === 'summary') this._bindSummaryEvents();
+    if (this.settingsOpen) this._bindSettingsEvents();
+  }
+
+  _renderTopBar() {
+    const hasKey = Boolean(this.settings.apiKey.trim());
+    const chipLabel =
+      this.settings.engine === 'demo'
+        ? 'Modo Demo'
+        : hasKey
+          ? 'Gemini conectado'
+          : 'Conectar Gemini';
+    const dotClass = this.settings.engine === 'demo' ? 'demo' : hasKey ? 'ready' : '';
+
+    return `
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark">
+            <img src="./icons/icon-192.png" alt="RoadTalk" />
+          </div>
+          <div>
+            <div class="brand-name">RoadTalk</div>
+            <div class="brand-sub">Inglés manos libres · Gemini</div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          ${
+            this.deferredInstallPrompt
+              ? `<button id="btn-install-pwa" class="status-chip" title="Instalar app en celular">Instalar</button>`
+              : ''
+          }
+          <button id="btn-open-settings" class="status-chip" aria-label="Configuración de Gemini">
+            <span class="status-dot ${dotClass}"></span>
+            <span>${chipLabel}</span>
+          </button>
+          <button id="btn-toggle-theme" class="icon-btn" aria-label="Cambiar tema día o noche" title="Modo día / noche">
+            ${this.settings.theme === 'dark' ? ICONS.sun : ICONS.moon}
+          </button>
+        </div>
+      </header>
+    `;
+  }
+
+  _renderNavBar() {
+    return `
+      <nav class="nav-bar" aria-label="Navegación principal">
+        <button id="nav-setup" class="nav-tab ${this.view === 'setup' ? 'active' : ''}">
+          ${ICONS.mic}
+          <span>Preparar viaje</span>
+        </button>
+        <button id="nav-history" class="nav-tab ${this.view === 'history' ? 'active' : ''}">
+          ${ICONS.history}
+          <span>Viajes y vocabulario</span>
+        </button>
+      </nav>
+    `;
+  }
+
+  _renderSetupView() {
+    const levelObj = CEFR_LEVELS.find((l) => l.id === this.settings.level) || CEFR_LEVELS[2];
+
+    return `
+      <section class="hero-header">
+        <h1>Practica inglés mientras manejas</h1>
+        <p>Configura tu sesión antes de arrancar. Una vez en marcha, todo funciona por voz.</p>
+      </section>
+
+      <section class="section-block">
+        <div class="section-label">
+          <span>Modo de práctica</span>
+        </div>
+        <div class="mode-grid">
+          ${PRACTICE_MODES.map(
+            (m) => `
+            <button class="mode-card ${this.settings.mode === m.id ? 'selected' : ''}" data-mode="${m.id}" id="mode-${m.id}">
+              <div class="mode-card-top">
+                <span class="mode-icon">${ICONS[m.icon]}</span>
+              </div>
+              <div class="mode-card-title">${esc(m.title)}</div>
+              <div class="mode-card-desc">${esc(m.description)}</div>
+            </button>
+          `
+          ).join('')}
+        </div>
+
+        ${this._renderModeSubPanel()}
+      </section>
+
+      <section class="section-block">
+        <div class="section-label">
+          <span>Nivel de inglés</span>
+          <span class="section-hint">${esc(levelObj.name)}</span>
+        </div>
+        <div class="cefr-grid">
+          ${CEFR_LEVELS.map(
+            (l) => `
+            <button class="cefr-btn ${this.settings.level === l.id ? 'selected' : ''}" data-level="${l.id}" id="level-${l.id}">
+              <span class="cefr-code">${l.label}</span>
+              <span class="cefr-name">${esc(l.name)}</span>
+            </button>
+          `
+          ).join('')}
+        </div>
+        <div class="field-help">${esc(levelObj.hint)}</div>
+      </section>
+
+      <section class="section-block">
+        <div class="section-label"><span>Ayuda en español</span></div>
+        <div class="segment-row cols-3">
+          ${SPANISH_HELP_OPTIONS.map(
+            (o) => `
+            <button class="segment-btn ${this.settings.spanishHelp === o.id ? 'selected' : ''}" data-spanish="${o.id}">
+              ${esc(o.label)}
+            </button>
+          `
+          ).join('')}
+        </div>
+      </section>
+
+      <section class="section-block">
+        <div class="section-label"><span>Correcciones y ritmo</span></div>
+        <div class="segment-row cols-2">
+          ${CORRECTION_STYLES.map(
+            (c) => `
+            <button class="segment-btn ${this.settings.correctionStyle === c.id ? 'selected' : ''}" data-correction="${c.id}">
+              ${esc(c.label)}
+            </button>
+          `
+          ).join('')}
+        </div>
+        <div class="segment-row cols-3">
+          ${PACE_OPTIONS.map(
+            (p) => `
+            <button class="segment-btn ${this.settings.pace === p.id ? 'selected' : ''}" data-pace="${p.id}">
+              Velocidad ${esc(p.label.toLowerCase())}
+            </button>
+          `
+          ).join('')}
+        </div>
+      </section>
+
+      <section class="section-block">
+        <div class="section-label">
+          <span>Motor de voz</span>
+          <button id="btn-engine-settings" class="link-inline" style="font-size:12px;">Ajustar modelos</button>
+        </div>
+        <div class="engine-strip">
+          ${ENGINE_OPTIONS.map(
+            (e) => `
+            <button class="engine-btn ${this.settings.engine === e.id ? 'selected' : ''}" data-engine="${e.id}" id="engine-${e.id}">
+              <span class="engine-title">${esc(e.label)}</span>
+              <span class="engine-sub">${esc(e.sublabel)}</span>
+            </button>
+          `
+          ).join('')}
+        </div>
+      </section>
+
+      <div class="info-banner">
+        ${ICONS.shield}
+        <div>
+          <strong>Consejo para el auto:</strong> Conecta el celular al Bluetooth del coche antes de iniciar. Al terminar, recibirás tu resumen con correcciones y vocabulario para revisar cuando ya estés estacionado.
+          ${
+            !this.settings.apiKey.trim() && this.settings.engine !== 'demo'
+              ? ` <button id="btn-banner-key" class="link-inline">Configurar Gemini API Key</button>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  _renderModeSubPanel() {
+    if (this.settings.mode === 'roleplay') {
+      return `
+        <div class="sub-panel">
+          <div class="section-label"><span>Elige el escenario</span></div>
+          <div class="chip-wrap">
+            ${ROLEPLAY_SCENARIOS.map(
+              (s) => `
+              <button class="choice-chip ${this.settings.scenario === s.id ? 'selected' : ''}" data-scenario="${s.id}">
+                ${esc(s.label)}
+              </button>
+            `
+            ).join('')}
+          </div>
+          ${
+            this.settings.scenario === 'custom'
+              ? `<input id="input-custom-scenario" class="text-input" type="text" placeholder="Ej. Negociar un aumento con mi jefe en inglés..." value="${esc(this.settings.customScenario)}" />`
+              : ''
+          }
+        </div>
+      `;
+    }
+
+    if (this.settings.mode === 'shadowing') {
+      return `
+        <div class="sub-panel">
+          <div class="section-label"><span>Tema de frases y vocabulario</span></div>
+          <div class="chip-wrap">
+            ${SHADOWING_TOPICS.map(
+              (t) => `
+              <button class="choice-chip ${this.settings.shadowingTopic === t.id ? 'selected' : ''}" data-shadowing="${t.id}">
+                ${esc(t.label)}
+              </button>
+            `
+            ).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    if (this.settings.mode === 'free') {
+      return `
+        <div class="sub-panel">
+          <div class="section-label">
+            <span>Tema inicial (opcional)</span>
+            <span class="section-hint">Déjalo vacío para charla libre</span>
+          </div>
+          <input id="input-free-topic" class="text-input" type="text" placeholder="Ej. tecnología, mi viaje, películas, deportes..." value="${esc(this.settings.freeTopic)}" />
+        </div>
+      `;
+    }
+
+    return '';
+  }
+
+  _renderStartDock() {
+    const label =
+      this.settings.engine === 'demo'
+        ? 'Iniciar viaje (Modo Demo)'
+        : 'Iniciar viaje manos libres';
+    return `
+      <div class="start-dock">
+        <button id="btn-start-drive" class="btn-primary-drive">
+          ${ICONS.mic}
+          <span>${label}</span>
+        </button>
+      </div>
+    `;
+  }
+
+  _renderDriveCockpit() {
+    return `
+      <div class="cockpit">
+        <header class="cockpit-header">
+          <div class="cockpit-meta">
+            <span id="cockpit-engine-badge" class="mono-badge ${this.activeEngineType}">
+              ${this.activeEngineType.toUpperCase()}
+            </span>
+            <span class="mono-badge">${esc(this.settings.level)}</span>
+            <span class="mono-badge">${esc(this.getModeLabel())}</span>
+            <span id="cockpit-wake-badge" class="mono-badge" style="display:${this.wakeLockActive ? 'inline-flex' : 'none'}">
+              Pantalla activa
+            </span>
+          </div>
+          <div id="cockpit-timer" class="trip-timer">${formatDuration(this.driveElapsedSec)}</div>
+        </header>
+
+        <section class="cockpit-stage">
+          <div class="visualizer-wrap">
+            <canvas id="cockpit-canvas" aria-label="Visualizador de voz en tiempo real"></canvas>
+          </div>
+          <div id="cockpit-state-label" class="cockpit-state-label ${this.driveState}">
+            ${esc(this.driveStateLabel)}
+          </div>
+          <div id="cockpit-caption-box" class="caption-card"></div>
+          <div id="cockpit-alert-slot" style="width:100%;"></div>
+        </section>
+
+        <section class="cockpit-controls" aria-label="Controles manos libres">
+          <button id="btn-repeat-slow" class="drive-quick-btn">
+            ${ICONS.repeat}
+            <span>Repetir más lento</span>
+          </button>
+
+          <button id="btn-center-mic" class="drive-center-btn" aria-label="Pausar o hablar">
+            ${ICONS.pause}
+            <span>Pausar</span>
+          </button>
+
+          <button id="btn-help-spanish" class="drive-quick-btn">
+            ${ICONS.translate}
+            <span>Ayuda en español</span>
+          </button>
+        </section>
+
+        ${
+          this.parkedDrawerOpen
+            ? `
+          <section class="parked-drawer">
+            <div class="section-label">
+              <span>Modo estacionado · Transcripción y texto</span>
+              <button id="btn-close-drawer" class="link-inline" style="font-size:12px;">Cerrar</button>
+            </div>
+            <div id="parked-transcript-list" class="transcript-mini"></div>
+            <form id="parked-text-form" class="parked-form">
+              <input id="parked-text-input" class="text-input" type="text" placeholder="Escribe en inglés o español (solo estacionado)..." autocomplete="off" />
+              <button type="submit" class="btn-send" aria-label="Enviar mensaje">${ICONS.send}</button>
+            </form>
+          </section>
+        `
+            : ''
+        }
+
+        <footer class="cockpit-footer">
+          <div class="cockpit-sub-actions">
+            <button id="btn-toggle-captions" class="ghost-pill">
+              ${this.settings.hideSubtitlesWhileDriving ? ICONS.eye : ICONS.eyeOff}
+              <span>${this.settings.hideSubtitlesWhileDriving ? 'Mostrar texto' : 'Solo audio'}</span>
+            </button>
+            <button id="btn-toggle-drawer" class="ghost-pill">
+              ${ICONS.keyboard}
+              <span>${this.parkedDrawerOpen ? 'Ocultar chat' : 'Chat (estacionado)'}</span>
+            </button>
+          </div>
+
+          <button id="btn-end-drive" class="btn-end-drive">
+            ${ICONS.stop}
+            <span>Terminar viaje y ver resumen</span>
+          </button>
+        </footer>
+      </div>
+    `;
+  }
+
+  _renderSummaryView() {
+    if (this.summaryLoading || !this.activeTrip) {
+      return `
+        <div class="loading-box">
+          <div class="spinner"></div>
+          <h2 style="margin:0; font-size:19px;">Analizando tu trayecto...</h2>
+          <p style="margin:0; color:var(--text-secondary); font-size:14px;">
+            Gemini está preparando tus correcciones, vocabulario nuevo y puntaje de fluidez.
+          </p>
+        </div>
+      `;
+    }
+
+    const trip = this.activeTrip;
+    const r = trip.report || {};
+
+    return `
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+        <button id="btn-back-from-summary" class="btn-secondary" style="height:38px; padding:0 12px;">
+          ${ICONS.arrowLeft}
+          <span>Volver</span>
+        </button>
+        <div style="display:flex; gap:8px;">
+          <button id="btn-export-md" class="btn-secondary" style="height:38px; padding:0 12px;">
+            ${ICONS.download}
+            <span>Exportar</span>
+          </button>
+        </div>
+      </div>
+
+      <section class="summary-hero">
+        <div class="score-ring" style="--score:${r.overallScore ?? 75};">
+          <div class="score-ring-inner">
+            <span class="score-val">${r.overallScore ?? '—'}</span>
+            <span class="score-sub">FLUIDEZ</span>
+          </div>
+        </div>
+        <div class="summary-hero-text">
+          <h2>${esc(r.levelEstimate || trip.level)} · ${formatDuration(trip.durationSec)}</h2>
+          <p>${esc(r.praise || '')}</p>
+        </div>
+      </section>
+
+      <section class="report-card">
+        <div class="section-label">
+          <span>Resumen del trayecto</span>
+          <span class="section-hint">${esc(trip.modeLabel)}</span>
+        </div>
+        <div style="font-size:14px; color:var(--text-secondary); line-height:1.5;">
+          ${esc(r.summary || '')}
+        </div>
+      </section>
+
+      <section class="report-card">
+        <div class="section-label">
+          <span>Correcciones clave</span>
+          <span class="section-hint">${(r.corrections || []).length} mejoras</span>
+        </div>
+        ${
+          (r.corrections || []).length
+            ? r.corrections
+                .map(
+                  (c, idx) => `
+              <div class="correction-item">
+                <span class="correction-cat">${esc(c.category || 'Mejora')}</span>
+                <div class="correction-orig">"${esc(c.original)}"</div>
+                <div class="correction-better-row">
+                  <div class="correction-better">"${esc(c.improved)}"</div>
+                  <button class="mini-icon-btn" data-speak="${esc(c.improved)}" id="speak-corr-${idx}" title="Escuchar pronunciación">
+                    ${ICONS.volume}
+                  </button>
+                </div>
+                <div class="correction-exp">${esc(c.explanation)}</div>
+              </div>
+            `
+                )
+                .join('')
+            : `<div class="field-help">No se registraron correcciones críticas en este viaje.</div>`
+        }
+      </section>
+
+      <section class="report-card">
+        <div class="section-label">
+          <span>Vocabulario y frases útiles</span>
+          <span class="section-hint">Toca para escuchar o guardar</span>
+        </div>
+        ${
+          (r.vocabulary || []).length
+            ? r.vocabulary
+                .map((v, idx) => {
+                  const saved = isVocabSaved(v.term, this.vocab);
+                  return `
+                  <div class="vocab-item">
+                    <div class="vocab-top">
+                      <div>
+                        <div class="vocab-term">${esc(v.term)}</div>
+                        <div class="vocab-trans">${esc(v.translation)}</div>
+                      </div>
+                      <div class="mini-action-group">
+                        <button class="mini-icon-btn" data-speak="${esc(v.term)}" title="Escuchar frase">
+                          ${ICONS.volume}
+                        </button>
+                        <button class="mini-icon-btn ${saved ? 'saved' : ''}" data-save-vocab="${idx}" title="Guardar en Mi Vocabulario">
+                          ${saved ? ICONS.bookmarkFilled : ICONS.bookmark}
+                        </button>
+                      </div>
+                    </div>
+                    ${v.pronunciationHint ? `<div class="vocab-phonetic">Pronunciación: ${esc(v.pronunciationHint)}</div>` : ''}
+                    ${v.example ? `<div class="vocab-example">"${esc(v.example)}"</div>` : ''}
+                  </div>
+                `;
+                })
+                .join('')
+            : `<div class="field-help">Sin vocabulario nuevo registrado.</div>`
+        }
+      </section>
+
+      ${
+        r.nextChallenge
+          ? `
+        <section class="report-card">
+          <div class="section-label"><span>Próximo reto en el auto</span></div>
+          <div style="font-size:14.5px; font-weight:600; color:var(--text-primary);">
+            ${esc(r.nextChallenge)}
+          </div>
+        </section>
+      `
+          : ''
+      }
+
+      <div class="action-row">
+        <button id="btn-new-trip" class="btn-primary-drive" style="height:54px;">
+          ${ICONS.mic}
+          <span>Preparar nuevo viaje</span>
+        </button>
+      </div>
+    `;
+  }
+
+  _renderHistoryView() {
+    const stats = computeStats(this.trips);
+
+    return `
+      <section class="stats-row">
+        <div class="stat-tile">
+          <div class="stat-num">${stats.totalTrips}</div>
+          <div class="stat-label">Viajes</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-num">${stats.totalMinutes}m</div>
+          <div class="stat-label">Practicados</div>
+        </div>
+        <div class="stat-tile">
+          <div class="stat-num">${stats.avgScore ?? '—'}</div>
+          <div class="stat-label">Fluidez prom.</div>
+        </div>
+      </section>
+
+      <div class="segment-row cols-2">
+        <button id="tab-trips" class="segment-btn ${this.historyTab === 'trips' ? 'selected' : ''}">
+          Viajes guardados (${this.trips.length})
+        </button>
+        <button id="tab-vocab" class="segment-btn ${this.historyTab === 'vocab' ? 'selected' : ''}">
+          Mi vocabulario (${this.vocab.length})
+        </button>
+      </div>
+
+      ${
+        this.historyTab === 'trips'
+          ? this._renderTripsList()
+          : this._renderVocabBank()
+      }
+    `;
+  }
+
+  _renderTripsList() {
+    if (!this.trips.length) {
+      return `
+        <div class="empty-state">
+          Aún no tienes viajes guardados. Inicia tu primera sesión manos libres y aquí aparecerán tus reportes post-manejo.
+        </div>
+      `;
+    }
+    return `
+      <div style="display:flex; flex-direction:column; gap:10px;">
+        ${this.trips
+          .map(
+            (t) => `
+          <div class="trip-row">
+            <button class="trip-row-main" data-open-trip="${esc(t.id)}">
+              <div class="trip-row-title">${esc(t.modeLabel)} · ${esc(t.level)}</div>
+              <div class="trip-row-meta">${formatTripDate(t.createdAt)} · ${formatDuration(t.durationSec)} · Puntaje ${t.report?.overallScore ?? '—'}/100</div>
+            </button>
+            <div class="mini-action-group">
+              <button class="mini-icon-btn" data-delete-trip="${esc(t.id)}" title="Eliminar viaje" aria-label="Eliminar viaje">
+                ${ICONS.trash}
+              </button>
+            </div>
+          </div>
+        `
+          )
+          .join('')}
+      </div>
+    `;
+  }
+
+  _renderVocabBank() {
+    if (!this.vocab.length) {
+      return `
+        <div class="empty-state">
+          Tu banco de vocabulario está vacío. Guarda frases desde cualquier resumen post-manejo para repasarlas con audio.
+        </div>
+      `;
+    }
+    return `
+      <div style="display:flex; flex-direction:column; gap:10px;">
+        ${this.vocab
+          .map(
+            (v) => `
+          <div class="vocab-item" style="background:var(--bg-surface); border:1px solid var(--border-hairline);">
+            <div class="vocab-top">
+              <div>
+                <div class="vocab-term">${esc(v.term)}</div>
+                <div class="vocab-trans">${esc(v.translation)}</div>
+              </div>
+              <div class="mini-action-group">
+                <button class="mini-icon-btn" data-speak="${esc(v.term)}" title="Escuchar">
+                  ${ICONS.volume}
+                </button>
+                <button class="mini-icon-btn saved" data-remove-vocab="${esc(v.term)}" title="Quitar de guardados">
+                  ${ICONS.bookmarkFilled}
+                </button>
+              </div>
+            </div>
+            ${v.pronunciationHint ? `<div class="vocab-phonetic">${esc(v.pronunciationHint)}</div>` : ''}
+            ${v.example ? `<div class="vocab-example">"${esc(v.example)}"</div>` : ''}
+          </div>
+        `
+          )
+          .join('')}
+      </div>
+    `;
+  }
+
+  _renderSettingsModal() {
+    const liveModels = Array.from(
+      new Set([
+        this.settings.liveModel,
+        ...(this.settings.discoveredLiveModels || []),
+        ...DEFAULT_LIVE_MODELS,
+      ])
+    ).filter(Boolean);
+
+    const stdModels = Array.from(
+      new Set([
+        this.settings.standardModel,
+        ...(this.settings.discoveredStandardModels || []),
+        ...DEFAULT_STANDARD_MODELS,
+      ])
+    ).filter(Boolean);
+
+    return `
+      <div id="settings-backdrop" class="modal-backdrop">
+        <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+          <div class="modal-header">
+            <h2 id="settings-title">Configuración de Gemini</h2>
+            <button id="btn-close-settings" class="icon-btn" aria-label="Cerrar">${ICONS.close}</button>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="input-api-key">Gemini API Key (Google AI Studio)</label>
+            <div class="field-row">
+              <input
+                id="input-api-key"
+                class="text-input"
+                type="password"
+                placeholder="AIzaSy..."
+                value="${esc(this.settings.apiKey)}"
+                autocomplete="off"
+              />
+              <button id="btn-test-key" class="btn-secondary">
+                ${this.settingsTestState?.status === 'loading' ? 'Probando...' : 'Probar'}
+              </button>
+            </div>
+            <div class="field-help">
+              Se guarda únicamente en este dispositivo (localStorage). Obtén tu clave gratis en
+              <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" class="link-inline">aistudio.google.com/apikey</a>.
+            </div>
+            ${
+              this.settingsTestState && this.settingsTestState.status !== 'loading'
+                ? `<div class="test-result ${this.settingsTestState.status}">${esc(this.settingsTestState.message)}</div>`
+                : ''
+            }
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="select-voice">Voz de Gemini Live</label>
+            <select id="select-voice" class="select-input">
+              ${GEMINI_VOICES.map(
+                (v) =>
+                  `<option value="${v.id}" ${this.settings.voiceName === v.id ? 'selected' : ''}>${esc(v.label)}</option>`
+              ).join('')}
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="select-live-model">Modelo Gemini Live (audio en tiempo real)</label>
+            <select id="select-live-model" class="select-input">
+              ${liveModels
+                .map(
+                  (m) =>
+                    `<option value="${esc(m)}" ${this.settings.liveModel === m ? 'selected' : ''}>${esc(m)}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="select-std-model">Modelo Estándar / Resúmenes post-manejo</label>
+            <select id="select-std-model" class="select-input">
+              ${stdModels
+                .map(
+                  (m) =>
+                    `<option value="${esc(m)}" ${this.settings.standardModel === m ? 'selected' : ''}>${esc(m)}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="field-label">Modo altavoz del auto (anti-eco)</div>
+              <div class="field-help">Evita que el micrófono capte la voz de Gemini por el Bluetooth del coche. Toca el botón central si quieres interrumpir.</div>
+            </div>
+            <button id="toggle-car-speaker" class="switch ${this.settings.carSpeakerMode ? 'on' : ''}" role="switch" aria-checked="${this.settings.carSpeakerMode}"></button>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="field-label">Respaldo automático a Modo Estándar</div>
+              <div class="field-help">Si Gemini Live pierde señal en carretera, cambia automáticamente a voz estándar sin perder el hilo.</div>
+            </div>
+            <button id="toggle-auto-fallback" class="switch ${this.settings.autoFallbackToStandard ? 'on' : ''}" role="switch" aria-checked="${this.settings.autoFallbackToStandard}"></button>
+          </div>
+
+          <button id="btn-save-settings" class="btn-primary-drive" style="height:52px;">
+            ${ICONS.check}
+            <span>Guardar y listo</span>
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  /* ============================================================
+     EVENT BINDING
+     ============================================================ */
+  _bindGlobalEvents() {
+    document.getElementById('btn-open-settings')?.addEventListener('click', () => {
+      this.settingsOpen = true;
+      this.settingsTestState = null;
+      this.render();
+    });
+
+    document.getElementById('btn-toggle-theme')?.addEventListener('click', () => {
+      this.updateSetting('theme', this.settings.theme === 'dark' ? 'light' : 'dark');
+    });
+
+    document.getElementById('btn-install-pwa')?.addEventListener('click', async () => {
+      if (!this.deferredInstallPrompt) return;
+      this.deferredInstallPrompt.prompt();
+      await this.deferredInstallPrompt.userChoice;
+      this.deferredInstallPrompt = null;
+      this.render();
+    });
+
+    document.getElementById('nav-setup')?.addEventListener('click', () => {
+      this.view = 'setup';
+      this.render();
+    });
+
+    document.getElementById('nav-history')?.addEventListener('click', () => {
+      this.view = 'history';
+      this.trips = loadTrips();
+      this.vocab = loadVocab();
+      this.render();
+    });
+  }
+
+  _bindSetupEvents() {
+    this.root.querySelectorAll('[data-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => this.updateSetting('mode', btn.dataset.mode));
+    });
+    this.root.querySelectorAll('[data-scenario]').forEach((btn) => {
+      btn.addEventListener('click', () => this.updateSetting('scenario', btn.dataset.scenario));
+    });
+    this.root.querySelectorAll('[data-shadowing]').forEach((btn) => {
+      btn.addEventListener('click', () =>
+        this.updateSetting('shadowingTopic', btn.dataset.shadowing)
+      );
+    });
+    this.root.querySelectorAll('[data-level]').forEach((btn) => {
+      btn.addEventListener('click', () => this.updateSetting('level', btn.dataset.level));
+    });
+    this.root.querySelectorAll('[data-spanish]').forEach((btn) => {
+      btn.addEventListener('click', () =>
+        this.updateSetting('spanishHelp', btn.dataset.spanish)
+      );
+    });
+    this.root.querySelectorAll('[data-correction]').forEach((btn) => {
+      btn.addEventListener('click', () =>
+        this.updateSetting('correctionStyle', btn.dataset.correction)
+      );
+    });
+    this.root.querySelectorAll('[data-pace]').forEach((btn) => {
+      btn.addEventListener('click', () => this.updateSetting('pace', btn.dataset.pace));
+    });
+    this.root.querySelectorAll('[data-engine]').forEach((btn) => {
+      btn.addEventListener('click', () => this.updateSetting('engine', btn.dataset.engine));
+    });
+
+    document.getElementById('input-custom-scenario')?.addEventListener('input', (e) => {
+      this.updateSetting('customScenario', e.target.value, false);
+    });
+    document.getElementById('input-free-topic')?.addEventListener('input', (e) => {
+      this.updateSetting('freeTopic', e.target.value, false);
+    });
+
+    document.getElementById('btn-engine-settings')?.addEventListener('click', () => {
+      this.settingsOpen = true;
+      this.render();
+    });
+    document.getElementById('btn-banner-key')?.addEventListener('click', () => {
+      this.settingsOpen = true;
+      this.render();
+    });
+
+    document.getElementById('btn-start-drive')?.addEventListener('click', () => {
+      this.startDrive();
+    });
+  }
+
+  _bindDriveEvents() {
+    document.getElementById('btn-center-mic')?.addEventListener('click', () => {
+      this.togglePause();
+    });
+    document.getElementById('btn-repeat-slow')?.addEventListener('click', () => {
+      this.triggerQuickCommand('repeat');
+    });
+    document.getElementById('btn-help-spanish')?.addEventListener('click', () => {
+      this.triggerQuickCommand('spanish');
+    });
+    document.getElementById('btn-end-drive')?.addEventListener('click', () => {
+      this.endDrive();
+    });
+    document.getElementById('btn-toggle-captions')?.addEventListener('click', () => {
+      this.updateSetting(
+        'hideSubtitlesWhileDriving',
+        !this.settings.hideSubtitlesWhileDriving,
+        false
+      );
+      this.render();
+      this._mountVisualizer();
+    });
+    document.getElementById('btn-toggle-drawer')?.addEventListener('click', () => {
+      this.parkedDrawerOpen = !this.parkedDrawerOpen;
+      this.render();
+      this._mountVisualizer();
+    });
+    document.getElementById('btn-close-drawer')?.addEventListener('click', () => {
+      this.parkedDrawerOpen = false;
+      this.render();
+      this._mountVisualizer();
+    });
+
+    document.getElementById('parked-text-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = document.getElementById('parked-text-input');
+      const val = input?.value?.trim();
+      if (!val || !this.engine) return;
+      input.value = '';
+      this.engine.sendTextCommand(val, true);
+    });
+  }
+
+  _bindSummaryEvents() {
+    document.getElementById('btn-back-from-summary')?.addEventListener('click', () => {
+      this.view = 'setup';
+      this.render();
+    });
+    document.getElementById('btn-new-trip')?.addEventListener('click', () => {
+      this.view = 'setup';
+      this.render();
+    });
+    document.getElementById('btn-export-md')?.addEventListener('click', () => {
+      if (this.activeTrip) exportTripAsMarkdown(this.activeTrip);
+    });
+
+    this.root.querySelectorAll('[data-speak]').forEach((btn) => {
+      btn.addEventListener('click', () => speakEnglishSample(btn.dataset.speak, 0.88));
+    });
+
+    this.root.querySelectorAll('[data-save-vocab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.saveVocab);
+        const item = this.activeTrip?.report?.vocabulary?.[idx];
+        if (!item) return;
+        const { list } = toggleVocabItem(item);
+        this.vocab = list;
+        this.render();
+      });
+    });
+  }
+
+  _bindHistoryEvents() {
+    document.getElementById('tab-trips')?.addEventListener('click', () => {
+      this.historyTab = 'trips';
+      this.render();
+    });
+    document.getElementById('tab-vocab')?.addEventListener('click', () => {
+      this.historyTab = 'vocab';
+      this.render();
+    });
+
+    this.root.querySelectorAll('[data-open-trip]').forEach((row) => {
+      row.addEventListener('click', (e) => {
+        if (e.target.closest('[data-delete-trip]')) return;
+        const trip = this.trips.find((t) => t.id === row.dataset.openTrip);
+        if (!trip) return;
+        this.activeTrip = trip;
+        this.summaryLoading = false;
+        this.view = 'summary';
+        this.render();
+      });
+    });
+
+    this.root.querySelectorAll('[data-delete-trip]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.trips = deleteTrip(btn.dataset.deleteTrip);
+        this.render();
+      });
+    });
+
+    this.root.querySelectorAll('[data-speak]').forEach((btn) => {
+      btn.addEventListener('click', () => speakEnglishSample(btn.dataset.speak, 0.88));
+    });
+
+    this.root.querySelectorAll('[data-remove-vocab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const { list } = toggleVocabItem({ term: btn.dataset.removeVocab });
+        this.vocab = list;
+        this.render();
+      });
+    });
+  }
+
+  _bindSettingsEvents() {
+    const close = () => {
+      this.settingsOpen = false;
+      this.render();
+    };
+
+    document.getElementById('btn-close-settings')?.addEventListener('click', close);
+    document.getElementById('settings-backdrop')?.addEventListener('click', (e) => {
+      if (e.target.id === 'settings-backdrop') close();
+    });
+
+    document.getElementById('input-api-key')?.addEventListener('input', (e) => {
+      this.updateSetting('apiKey', e.target.value.trim(), false);
+    });
+    document.getElementById('select-voice')?.addEventListener('change', (e) => {
+      this.updateSetting('voiceName', e.target.value, false);
+    });
+    document.getElementById('select-live-model')?.addEventListener('change', (e) => {
+      this.updateSetting('liveModel', e.target.value, false);
+    });
+    document.getElementById('select-std-model')?.addEventListener('change', (e) => {
+      this.updateSetting('standardModel', e.target.value, false);
+    });
+    document.getElementById('toggle-car-speaker')?.addEventListener('click', () => {
+      this.updateSetting('carSpeakerMode', !this.settings.carSpeakerMode);
+    });
+    document.getElementById('toggle-auto-fallback')?.addEventListener('click', () => {
+      this.updateSetting('autoFallbackToStandard', !this.settings.autoFallbackToStandard);
+    });
+
+    document.getElementById('btn-test-key')?.addEventListener('click', async () => {
+      const keyInput = document.getElementById('input-api-key');
+      const key = keyInput ? keyInput.value.trim() : this.settings.apiKey;
+      this.updateSetting('apiKey', key, false);
+      this.settingsTestState = { status: 'loading', message: 'Validando clave...' };
+      this.render();
+
+      try {
+        const result = await testAndDiscoverGeminiModels(key);
+        this.settings = {
+          ...this.settings,
+          discoveredLiveModels: result.liveModels,
+          discoveredStandardModels: result.standardModels,
+          liveModel: result.liveModels[0] || this.settings.liveModel,
+          standardModel: result.standardModels[0] || this.settings.standardModel,
+        };
+        saveSettings(this.settings);
+        this.settingsTestState = {
+          status: 'ok',
+          message: `Conexión exitosa. Detectados ${result.liveModels.length} modelos Live y ${result.standardModels.length} modelos estándar. Seleccionado: ${this.settings.liveModel}.`,
+        };
+      } catch (err) {
+        this.settingsTestState = {
+          status: 'err',
+          message: err.message,
+        };
+      }
+      this.render();
+    });
+
+    document.getElementById('btn-save-settings')?.addEventListener('click', () => {
+      const keyInput = document.getElementById('input-api-key');
+      if (keyInput) this.updateSetting('apiKey', keyInput.value.trim(), false);
+      this.settingsOpen = false;
+      this.render();
+    });
+  }
+}
