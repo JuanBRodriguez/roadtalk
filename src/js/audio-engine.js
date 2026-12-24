@@ -1,3 +1,5 @@
+import { NOISE_FILTER_OPTIONS } from './config.js';
+
 /**
  * Web Audio engine for Gemini Live API:
  * - Captures mic at native rate, downsamples to 16kHz 16-bit PCM mono little-endian.
@@ -78,6 +80,8 @@ export class AudioEngine {
     this.workletNode = null;
     this.scriptNode = null;
     this.sourceNode = null;
+    this.highpassNode = null;
+    this.lowpassNode = null;
     this.silentGain = null;
     this.outputAnalyser = null;
     this.outputDataArray = null;
@@ -88,6 +92,50 @@ export class AudioEngine {
     this.onPcmChunk = null;
     this.onPlaybackStateChange = null;
     this._isPlaying = false;
+    this.noiseFilterLevel = 'medium';
+    this._gateHoldUntil = 0;
+  }
+
+  _getFilterPreset(level = this.noiseFilterLevel) {
+    return NOISE_FILTER_OPTIONS.find((o) => o.id === level) || NOISE_FILTER_OPTIONS[2];
+  }
+
+  setNoiseFilterLevel(level) {
+    this.noiseFilterLevel = level || 'medium';
+    const preset = this._getFilterPreset(this.noiseFilterLevel);
+    if (this.captureCtx && this.highpassNode) {
+      this.highpassNode.frequency.setTargetAtTime(
+        preset.highpassHz > 0 ? preset.highpassHz : 10,
+        this.captureCtx.currentTime,
+        0.02
+      );
+    }
+    if (this.captureCtx && this.lowpassNode) {
+      const nyquistSafe = Math.min(20000, this.captureCtx.sampleRate * 0.48);
+      this.lowpassNode.frequency.setTargetAtTime(
+        preset.lowpassHz > 0 ? preset.lowpassHz : nyquistSafe,
+        this.captureCtx.currentTime,
+        0.02
+      );
+    }
+  }
+
+  _applyNoiseGate(pcmBuffer, rms) {
+    const preset = this._getFilterPreset();
+    if (!preset.gateThreshold || preset.gateThreshold <= 0) {
+      return { buffer: pcmBuffer, gatedRms: rms };
+    }
+    const now = performance.now();
+    if (rms >= preset.gateThreshold) {
+      this._gateHoldUntil = now + (preset.hangoverMs || 450);
+      return { buffer: pcmBuffer, gatedRms: rms };
+    }
+    if (now <= this._gateHoldUntil) {
+      return { buffer: pcmBuffer, gatedRms: rms };
+    }
+    // Below ambient noise floor: send silence frames so Gemini VAD detects clean end-of-speech
+    const silent = new Int16Array(pcmBuffer.byteLength / 2);
+    return { buffer: silent.buffer, gatedRms: 0 };
   }
 
   /**
@@ -113,8 +161,10 @@ export class AudioEngine {
     }
   }
 
-  async startCapture(onPcmChunk) {
+  async startCapture(onPcmChunk, options = {}) {
     this.onPcmChunk = onPcmChunk;
+    this.noiseFilterLevel = options.noiseFilterLevel || this.noiseFilterLevel || 'medium';
+    this._gateHoldUntil = 0;
     this.unlockAudioContexts();
 
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -135,7 +185,23 @@ export class AudioEngine {
       await this.captureCtx.resume();
     }
 
+    const preset = this._getFilterPreset();
     this.sourceNode = this.captureCtx.createMediaStreamSource(this.mediaStream);
+
+    this.highpassNode = this.captureCtx.createBiquadFilter();
+    this.highpassNode.type = 'highpass';
+    this.highpassNode.Q.value = 0.7;
+    this.highpassNode.frequency.value = preset.highpassHz > 0 ? preset.highpassHz : 10;
+
+    this.lowpassNode = this.captureCtx.createBiquadFilter();
+    this.lowpassNode.type = 'lowpass';
+    this.lowpassNode.Q.value = 0.7;
+    const nyquistSafe = Math.min(20000, this.captureCtx.sampleRate * 0.48);
+    this.lowpassNode.frequency.value = preset.lowpassHz > 0 ? preset.lowpassHz : nyquistSafe;
+
+    this.sourceNode.connect(this.highpassNode);
+    this.highpassNode.connect(this.lowpassNode);
+
     this.silentGain = this.captureCtx.createGain();
     this.silentGain.gain.value = 0;
 
@@ -151,12 +217,13 @@ export class AudioEngine {
         this.workletNode = new AudioWorkletNode(this.captureCtx, 'pcm-capture-processor');
         this.workletNode.port.onmessage = (event) => {
           const { pcm, rms } = event.data;
-          this.inputRms = this.muted ? 0 : rms;
+          const { buffer, gatedRms } = this._applyNoiseGate(pcm, rms);
+          this.inputRms = this.muted ? 0 : gatedRms;
           if (!this.muted && this.onPcmChunk) {
-            this.onPcmChunk(pcm, rms);
+            this.onPcmChunk(buffer, gatedRms);
           }
         };
-        this.sourceNode.connect(this.workletNode);
+        this.lowpassNode.connect(this.workletNode);
         this.workletNode.connect(this.silentGain);
         this.silentGain.connect(this.captureCtx.destination);
         usedWorklet = true;
@@ -175,7 +242,6 @@ export class AudioEngine {
         let sumSq = 0;
         for (let i = 0; i < channel.length; i++) sumSq += channel[i] * channel[i];
         const rms = Math.sqrt(sumSq / channel.length);
-        this.inputRms = this.muted ? 0 : rms;
 
         while (phase < channel.length) {
           const idx = Math.floor(phase);
@@ -187,12 +253,14 @@ export class AudioEngine {
 
         while (pending.length >= 1600) {
           const chunk = new Int16Array(pending.splice(0, 1600));
+          const { buffer, gatedRms } = this._applyNoiseGate(chunk.buffer, rms);
+          this.inputRms = this.muted ? 0 : gatedRms;
           if (!this.muted && this.onPcmChunk) {
-            this.onPcmChunk(chunk.buffer, rms);
+            this.onPcmChunk(buffer, gatedRms);
           }
         }
       };
-      this.sourceNode.connect(this.scriptNode);
+      this.lowpassNode.connect(this.scriptNode);
       this.scriptNode.connect(this.silentGain);
       this.silentGain.connect(this.captureCtx.destination);
     }
@@ -296,6 +364,18 @@ export class AudioEngine {
         this.scriptNode.disconnect();
       } catch {}
       this.scriptNode = null;
+    }
+    if (this.lowpassNode) {
+      try {
+        this.lowpassNode.disconnect();
+      } catch {}
+      this.lowpassNode = null;
+    }
+    if (this.highpassNode) {
+      try {
+        this.highpassNode.disconnect();
+      } catch {}
+      this.highpassNode = null;
     }
     if (this.sourceNode) {
       try {

@@ -1,56 +1,118 @@
+import { DEFAULT_STANDARD_MODELS } from './config.js';
 import { buildSummaryPrompt } from './prompts.js';
 
 /**
  * Generates a structured post-drive review using Gemini REST API,
- * with a clean local fallback when offline or running in Demo mode.
+ * with fallback model retries and an honest local fallback when offline or in Demo mode.
  */
-export async function generatePostDriveReport(transcript, settings, durationSec) {
+export async function generatePostDriveReport(
+  transcript,
+  settings,
+  durationSec,
+  usedEngine = settings.engine
+) {
   const apiKey = (settings.apiKey || '').trim();
-  const hasRealSession = apiKey && settings.engine !== 'demo' && transcript.length > 0;
+  const isDemo = usedEngine === 'demo';
+  const hasRealSession = Boolean(apiKey && !isDemo && transcript.length > 0);
+
+  let lastError = '';
 
   if (hasRealSession) {
-    try {
-      const modelId = (settings.standardModel || 'gemini-2.5-flash').replace(/^models\//, '');
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        modelId
-      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const candidateModels = Array.from(
+      new Set([
+        settings.standardModel,
+        ...(settings.discoveredStandardModels || []),
+        ...DEFAULT_STANDARD_MODELS,
+      ])
+    )
+      .filter(Boolean)
+      .map((m) => m.replace(/^models\//, ''));
 
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: buildSummaryPrompt(transcript, settings) }],
+    for (const modelId of candidateModels) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          modelId
+        )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: 'user',
+                parts: [{ text: buildSummaryPrompt(transcript, settings) }],
+              },
+            ],
+            generationConfig: {
+              temperature: 0.4,
+              maxOutputTokens: 2048,
+              responseMimeType: 'application/json',
             },
-          ],
-          generationConfig: {
-            temperature: 0.4,
-            responseMimeType: 'application/json',
-          },
-        }),
-      });
+          }),
+        });
 
-      if (res.ok) {
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const errJson = await res.json();
+            detail = errJson?.error?.message || detail;
+          } catch {}
+          lastError = `${modelId}: ${detail}`;
+          continue;
+        }
+
         const data = await res.json();
-        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        const cleaned = rawText
-          .replace(/^```json\s*/i, '')
-          .replace(/```$/i, '')
+        const parts = data?.candidates?.[0]?.content?.parts || [];
+        // Exclude internal thinking parts returned by Gemini 2.5+ models
+        const rawText = parts
+          .filter((p) => !p.thought && typeof p.text === 'string')
+          .map((p) => p.text)
+          .join('')
           .trim();
-        const parsed = JSON.parse(cleaned);
-        return normalizeReport(parsed, settings);
+
+        const parsed = extractJsonObject(rawText);
+        if (parsed) {
+          return normalizeReport(parsed, settings, modelId);
+        }
+        lastError = `${modelId}: respuesta JSON inválida`;
+      } catch (err) {
+        lastError = `${modelId}: ${err?.message || 'error de red'}`;
+        console.warn(`Error generando resumen con ${modelId}:`, err);
       }
-    } catch (err) {
-      console.warn('Usando resumen local de respaldo:', err);
     }
   }
 
-  return buildFallbackReport(transcript, settings, durationSec);
+  return buildFallbackReport(transcript, settings, durationSec, {
+    isDemo,
+    hasApiKey: Boolean(apiKey),
+    lastError,
+  });
 }
 
-function normalizeReport(parsed, settings) {
+function extractJsonObject(rawText) {
+  if (!rawText) return null;
+  const cleaned = rawText
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+
+  try {
+    return JSON.parse(cleaned);
+  } catch {}
+
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+    } catch {}
+  }
+  return null;
+}
+
+function normalizeReport(parsed, settings, modelId = '') {
   return {
     overallScore:
       typeof parsed.overallScore === 'number'
@@ -69,16 +131,45 @@ function normalizeReport(parsed, settings) {
       parsed.nextChallenge ||
       'En tu próximo trayecto intenta conectar dos ideas seguidas usando conectores como "actually" o "on top of that".',
     source: 'gemini',
+    modelUsed: modelId,
   };
 }
 
-function buildFallbackReport(transcript, settings, durationSec) {
+function buildFallbackReport(transcript, settings, durationSec, meta = {}) {
   const userTurns = transcript.filter((m) => m.role === 'user');
   const wordCount = userTurns.reduce(
     (sum, m) => sum + (m.text ? m.text.trim().split(/\s+/).length : 0),
     0
   );
-  const score = Math.min(92, Math.max(68, 70 + userTurns.length * 4 + Math.min(10, Math.floor(wordCount / 8))));
+  const score = Math.min(
+    92,
+    Math.max(68, 70 + userTurns.length * 4 + Math.min(10, Math.floor(wordCount / 8)))
+  );
+
+  // Only show example corrections/vocab in Demo mode; never fabricate fake mistakes for real sessions
+  if (!meta.isDemo) {
+    const reasonText = !meta.hasApiKey
+      ? 'No hay una Gemini API Key configurada para analizar la transcripción.'
+      : transcript.length === 0
+        ? 'No se registró texto de la conversación en esta sesión (verifica que el micrófono haya captado tu voz).'
+        : `No se pudo contactar a Gemini para generar el análisis automático (${meta.lastError || 'sin conexión'}).`;
+
+    return {
+      overallScore: userTurns.length > 0 ? score : null,
+      levelEstimate: `${settings.level}`,
+      praise:
+        userTurns.length > 0
+          ? `Se guardaron ${transcript.length} mensajes (${userTurns.length} tuyos) durante ${Math.max(1, Math.round(durationSec / 60))} min.`
+          : 'Sesión guardada en el historial.',
+      summary: `${reasonText} Tu conversación completa quedó guardada abajo y puedes reintentar el análisis con Gemini cuando tengas conexión.`,
+      corrections: [],
+      vocabulary: [],
+      nextChallenge:
+        'Pulsa "Reanalizar con Gemini" en este reporte para obtener correcciones personalizadas sobre tu conversación real.',
+      source: 'local',
+      errorDetail: meta.lastError || '',
+    };
+  }
 
   const modeVocab = {
     roleplay: [
@@ -147,13 +238,13 @@ function buildFallbackReport(transcript, settings, durationSec) {
 
   return {
     overallScore: score,
-    levelEstimate: `${settings.level} constante`,
+    levelEstimate: `${settings.level} (Demo)`,
     praise:
       userTurns.length > 0
-        ? `Completaste ${userTurns.length} ${userTurns.length === 1 ? 'intervención hablada' : 'intervenciones habladas'} durante ${Math.max(1, Math.round(durationSec / 60))} min. Mantener el hábito en cada trayecto acelera mucho la fluidez.`
-        : 'Exploraste la cabina manos libres de RoadTalk. Con tu Gemini API Key obtendrás análisis detallado de cada frase real que digas.',
+        ? `Completaste ${userTurns.length} ${userTurns.length === 1 ? 'intervención hablada' : 'intervenciones habladas'} en modo Demo.`
+        : 'Exploraste la cabina manos libres de RoadTalk en modo Demo.',
     summary:
-      'Resumen generado localmente para repaso rápido al estacionar. Configura tu Gemini API Key en Ajustes para recibir correcciones personalizadas basadas en tu audio real.',
+      'Resumen de ejemplo del modo Demo. Usa Gemini Live o Modo Estándar con tu API Key para recibir análisis real de cada frase que digas.',
     corrections: [
       {
         original: 'I am driving to my work',
@@ -171,6 +262,6 @@ function buildFallbackReport(transcript, settings, durationSec) {
     vocabulary: vocab,
     nextChallenge:
       'En tu próximo trayecto intenta responder usando al menos 2 frases del vocabulario guardado hoy.',
-    source: 'local',
+    source: 'demo',
   };
 }

@@ -6,6 +6,7 @@ import {
   SPANISH_HELP_OPTIONS,
   CORRECTION_STYLES,
   PACE_OPTIONS,
+  NOISE_FILTER_OPTIONS,
   ENGINE_OPTIONS,
   GEMINI_VOICES,
   DEFAULT_LIVE_MODELS,
@@ -118,6 +119,9 @@ export class RoadTalkApp {
     this.settings = { ...this.settings, [key]: value };
     saveSettings(this.settings);
     if (key === 'theme') this._applyTheme();
+    if (key === 'noiseFilterLevel' && this.engine?.audio?.setNoiseFilterLevel) {
+      this.engine.audio.setNoiseFilterLevel(value);
+    }
     if (rerender) this.render();
   }
 
@@ -329,18 +333,24 @@ export class RoadTalkApp {
       1,
       this.driveStartMs ? Math.floor((Date.now() - this.driveStartMs) / 1000) : this.driveElapsedSec
     );
-    const transcriptSnapshot = [...this.transcript];
     const modeLabel = this.getModeLabel();
     const usedEngine = this.activeEngineType;
 
+    // Teardown first so GeminiLiveEngine.stop() flushes any in-progress user/AI transcript drafts
     this._teardownSession(true);
+    const transcriptSnapshot = [...this.transcript];
 
     this.view = 'summary';
     this.summaryLoading = true;
     this.activeTrip = null;
     this.render();
 
-    const report = await generatePostDriveReport(transcriptSnapshot, this.settings, durationSec);
+    const report = await generatePostDriveReport(
+      transcriptSnapshot,
+      this.settings,
+      durationSec,
+      usedEngine
+    );
     const trip = {
       id: `trip-${Date.now()}`,
       createdAt: new Date().toISOString(),
@@ -356,6 +366,25 @@ export class RoadTalkApp {
 
     this.trips = saveTrip(trip);
     this.activeTrip = trip;
+    this.summaryLoading = false;
+    this.render();
+  }
+
+  async reanalyzeActiveTrip() {
+    const trip = this.activeTrip;
+    if (!trip || !Array.isArray(trip.transcript) || !trip.transcript.length) return;
+    this.summaryLoading = true;
+    this.render();
+
+    const report = await generatePostDriveReport(
+      trip.transcript,
+      this.settings,
+      trip.durationSec,
+      trip.engine === 'demo' ? 'live' : trip.engine || 'live'
+    );
+    const updated = { ...trip, report };
+    this.trips = saveTrip(updated);
+    this.activeTrip = updated;
     this.summaryLoading = false;
     this.render();
   }
@@ -573,6 +602,15 @@ export class RoadTalkApp {
 
   _renderSetupView() {
     const levelObj = CEFR_LEVELS.find((l) => l.id === this.settings.level) || CEFR_LEVELS[2];
+    const spanishObj =
+      SPANISH_HELP_OPTIONS.find((o) => o.id === this.settings.spanishHelp) ||
+      SPANISH_HELP_OPTIONS[0];
+    const corrObj =
+      CORRECTION_STYLES.find((c) => c.id === this.settings.correctionStyle) ||
+      CORRECTION_STYLES[0];
+    const noiseObj =
+      NOISE_FILTER_OPTIONS.find((n) => n.id === this.settings.noiseFilterLevel) ||
+      NOISE_FILTER_OPTIONS[2];
 
     return `
       <section class="hero-header">
@@ -620,7 +658,7 @@ export class RoadTalkApp {
       </section>
 
       <section class="section-block">
-        <div class="section-label"><span>Ayuda en español</span></div>
+        <div class="section-label"><span>Idioma del feedback y ayuda</span></div>
         <div class="segment-row cols-3">
           ${SPANISH_HELP_OPTIONS.map(
             (o) => `
@@ -630,6 +668,7 @@ export class RoadTalkApp {
           `
           ).join('')}
         </div>
+        <div class="field-help">${esc(spanishObj.hint)}</div>
       </section>
 
       <section class="section-block">
@@ -643,6 +682,7 @@ export class RoadTalkApp {
           `
           ).join('')}
         </div>
+        <div class="field-help">${esc(corrObj.hint)}</div>
         <div class="segment-row cols-3">
           ${PACE_OPTIONS.map(
             (p) => `
@@ -652,6 +692,23 @@ export class RoadTalkApp {
           `
           ).join('')}
         </div>
+      </section>
+
+      <section class="section-block">
+        <div class="section-label">
+          <span>Filtro de ruido ambiente</span>
+          <span class="section-hint">${esc(noiseObj.label)}</span>
+        </div>
+        <div class="segment-row cols-4">
+          ${NOISE_FILTER_OPTIONS.map(
+            (n) => `
+            <button class="segment-btn ${this.settings.noiseFilterLevel === n.id ? 'selected' : ''}" data-noise-filter="${n.id}">
+              ${esc(n.label)}
+            </button>
+          `
+          ).join('')}
+        </div>
+        <div class="field-help">${esc(noiseObj.hint)}</div>
       </section>
 
       <section class="section-block">
@@ -969,6 +1026,43 @@ export class RoadTalkApp {
           : ''
       }
 
+      ${
+        r.source === 'local' && (trip.transcript || []).length > 0 && this.settings.apiKey.trim()
+          ? `
+        <div class="action-row">
+          <button id="btn-reanalyze-trip" class="btn-secondary" style="width:100%; height:46px;">
+            ${ICONS.repeat}
+            <span>Reanalizar conversación con Gemini</span>
+          </button>
+        </div>
+      `
+          : ''
+      }
+
+      <section class="report-card">
+        <div class="section-label">
+          <span>Transcripción de la conversación</span>
+          <span class="section-hint">${(trip.transcript || []).length} mensajes</span>
+        </div>
+        ${
+          (trip.transcript || []).length
+            ? `
+          <div class="summary-transcript">
+            ${trip.transcript
+              .map(
+                (m) => `
+              <div class="msg-row ${m.role === 'user' ? 'user' : 'ai'}">
+                <strong>${m.role === 'user' ? 'Tú' : 'Coach'}:</strong> ${esc(m.text)}
+              </div>
+            `
+              )
+              .join('')}
+          </div>
+        `
+            : `<div class="field-help">No se capturaron mensajes de texto en esta sesión.</div>`
+        }
+      </section>
+
       <div class="action-row">
         <button id="btn-new-trip" class="btn-primary-drive" style="height:54px;">
           ${ICONS.mic}
@@ -1030,7 +1124,7 @@ export class RoadTalkApp {
           <div class="trip-row">
             <button class="trip-row-main" data-open-trip="${esc(t.id)}">
               <div class="trip-row-title">${esc(t.modeLabel)} · ${esc(t.level)}</div>
-              <div class="trip-row-meta">${formatTripDate(t.createdAt)} · ${formatDuration(t.durationSec)} · Puntaje ${t.report?.overallScore ?? '—'}/100</div>
+              <div class="trip-row-meta">${formatTripDate(t.createdAt)} · ${formatDuration(t.durationSec)} · ${(t.transcript || []).length} mensajes · Puntaje ${t.report?.overallScore ?? '—'}/100</div>
             </button>
             <div class="mini-action-group">
               <button class="mini-icon-btn" data-delete-trip="${esc(t.id)}" title="Eliminar viaje" aria-label="Eliminar viaje">
@@ -1168,6 +1262,16 @@ export class RoadTalkApp {
             </select>
           </div>
 
+          <div class="field-group">
+            <label class="field-label" for="select-noise-filter">Filtro de ruido ambiente (micrófono)</label>
+            <select id="select-noise-filter" class="select-input">
+              ${NOISE_FILTER_OPTIONS.map(
+                (n) =>
+                  `<option value="${esc(n.id)}" ${this.settings.noiseFilterLevel === n.id ? 'selected' : ''}>${esc(n.label)} — ${esc(n.hint)}</option>`
+              ).join('')}
+            </select>
+          </div>
+
           <div class="toggle-row">
             <div>
               <div class="field-label">Modo altavoz del auto (anti-eco)</div>
@@ -1256,6 +1360,11 @@ export class RoadTalkApp {
     this.root.querySelectorAll('[data-pace]').forEach((btn) => {
       btn.addEventListener('click', () => this.updateSetting('pace', btn.dataset.pace));
     });
+    this.root.querySelectorAll('[data-noise-filter]').forEach((btn) => {
+      btn.addEventListener('click', () =>
+        this.updateSetting('noiseFilterLevel', btn.dataset.noiseFilter)
+      );
+    });
     this.root.querySelectorAll('[data-engine]').forEach((btn) => {
       btn.addEventListener('click', () => this.updateSetting('engine', btn.dataset.engine));
     });
@@ -1335,6 +1444,9 @@ export class RoadTalkApp {
     });
     document.getElementById('btn-export-md')?.addEventListener('click', () => {
       if (this.activeTrip) exportTripAsMarkdown(this.activeTrip);
+    });
+    document.getElementById('btn-reanalyze-trip')?.addEventListener('click', () => {
+      this.reanalyzeActiveTrip();
     });
 
     this.root.querySelectorAll('[data-speak]').forEach((btn) => {
@@ -1418,6 +1530,9 @@ export class RoadTalkApp {
     });
     document.getElementById('select-std-model')?.addEventListener('change', (e) => {
       this.updateSetting('standardModel', e.target.value, false);
+    });
+    document.getElementById('select-noise-filter')?.addEventListener('change', (e) => {
+      this.updateSetting('noiseFilterLevel', e.target.value, false);
     });
     document.getElementById('toggle-car-speaker')?.addEventListener('click', () => {
       this.updateSetting('carSpeakerMode', !this.settings.carSpeakerMode);

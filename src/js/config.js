@@ -92,13 +92,25 @@ export const SHADOWING_TOPICS = [
 ];
 
 export const SPANISH_HELP_OPTIONS = [
-  { id: 'when_stuck', label: 'Si me trabo', hint: 'Habla inglés; explica los errores en español y te ayuda si te trabas.' },
-  { id: 'brief_tips', label: 'Tips breves', hint: 'Conversación en inglés con todas las correcciones y tips breves en español.' },
-  { id: 'english_only', label: '100% inglés', hint: 'Inmersión total en inglés; solo simplifica si no entiendes.' },
+  {
+    id: 'brief_tips',
+    label: 'Feedback español',
+    hint: 'Charla en inglés, pero toda corrección o explicación de errores se da 100% en español.',
+  },
+  {
+    id: 'when_stuck',
+    label: 'Parcial (si trabo)',
+    hint: 'Charla y correcciones ligeras en inglés; explica en español solo si lo pides o te trabas.',
+  },
+  {
+    id: 'english_only',
+    label: '100% inglés',
+    hint: 'Inmersión total en inglés; nunca cambia a español.',
+  },
 ];
 
 export const CORRECTION_STYLES = [
-  { id: 'gentle_live', label: 'Suaves al hablar', hint: 'Corrige 1 detalle importante con naturalidad sin cortar el ritmo.' },
+  { id: 'gentle_live', label: 'Suaves al hablar', hint: 'Corrige 1 detalle importante por turno sin cortar el ritmo.' },
   { id: 'end_only', label: 'Solo al final', hint: 'No interrumpe por errores; los guarda para el resumen post-manejo.' },
 ];
 
@@ -106,6 +118,45 @@ export const PACE_OPTIONS = [
   { id: 'slow', label: 'Pausada', ttsRate: 0.84 },
   { id: 'natural', label: 'Natural', ttsRate: 0.98 },
   { id: 'fast', label: 'Nativa', ttsRate: 1.1 },
+];
+
+export const NOISE_FILTER_OPTIONS = [
+  {
+    id: 'off',
+    label: 'Apagado',
+    hint: 'Sin filtro adicional; ideal para lugares silenciosos.',
+    highpassHz: 0,
+    lowpassHz: 0,
+    gateThreshold: 0,
+    hangoverMs: 0,
+  },
+  {
+    id: 'low',
+    label: 'Suave',
+    hint: 'Reduce zumbidos suaves y ruido de fondo ligero.',
+    highpassHz: 85,
+    lowpassHz: 0,
+    gateThreshold: 0.008,
+    hangoverMs: 520,
+  },
+  {
+    id: 'medium',
+    label: 'Medio',
+    hint: 'Recomendado para manejo en ciudad: filtra motor y tránsito.',
+    highpassHz: 140,
+    lowpassHz: 6500,
+    gateThreshold: 0.018,
+    hangoverMs: 480,
+  },
+  {
+    id: 'high',
+    label: 'Alto',
+    hint: 'Filtro fuerte para autopista, viento o cabina muy ruidosa.',
+    highpassHz: 220,
+    lowpassHz: 4200,
+    gateThreshold: 0.035,
+    hangoverMs: 420,
+  },
 ];
 
 export const ENGINE_OPTIONS = [
@@ -163,6 +214,7 @@ export const DEFAULT_SETTINGS = {
   spanishHelp: 'brief_tips',
   correctionStyle: 'gentle_live',
   pace: 'natural',
+  noiseFilterLevel: 'medium', // 'off' | 'low' | 'medium' | 'high'
   carSpeakerMode: true, // Half-duplex echo protection for Bluetooth car audio
   autoFallbackToStandard: true,
   hideSubtitlesWhileDriving: false,

@@ -15,19 +15,22 @@ export function buildCoachSystemPrompt(settings) {
         : 'Speak at a comfortable, clear, natural conversational speed.';
 
   const englishOnly = settings.spanishHelp === 'english_only';
+  const fullSpanishFeedback = settings.spanishHelp === 'brief_tips';
 
   const spanishRule = englishOnly
     ? 'Stay 100% in English at all times. If the driver struggles, simplify your English or rephrase patiently instead of switching to Spanish.'
-    : settings.spanishHelp === 'brief_tips'
-      ? 'Conduct the conversation in English, and ALWAYS give every error explanation, grammar correction, or vocabulary tip briefly in Spanish (1 concise sentence), quoting the corrected English phrase clearly in English before returning immediately to English.'
-      : 'Conduct the conversation in English, ALWAYS explain any English mistake or correction briefly in Spanish (1 concise sentence, quoting the natural English phrase clearly), and also switch briefly to Spanish if the driver asks in Spanish, asks "how do you say...", or seems stuck—then guide them right back into English.';
+    : fullSpanishFeedback
+      ? 'MANDATORY 100% SPANISH FEEDBACK RULE: Conduct the conversation and questions in English, BUT EVERY SINGLE TIME you correct an error, explain grammar, vocabulary, phrasing, or pronunciation, or give a tip, you MUST deliver that entire explanation 100% IN SPANISH (español natural y claro), pronouncing only the target English phrase in English before switching right back to English to continue the chat. NEVER explain a mistake in English. Regla obligatoria: toda corrección y explicación de errores en inglés debe darse siempre 100% en español.'
+      : 'Conduct the conversation and brief recasts primarily in English. Switch briefly to Spanish ONLY when the driver explicitly speaks Spanish, asks "how do you say..." or "explain in Spanish", or seems genuinely stuck—then guide them right back into English.';
 
   const correctionRule =
     settings.correctionStyle === 'end_only'
       ? 'Do NOT interrupt the flow with grammar corrections during the drive unless a misunderstanding blocks communication. Focus on keeping the conversation engaging; errors will be reviewed after parking.'
-      : englishOnly
-        ? 'When the driver makes a noticeable grammar, phrasing, or pronunciation mistake, model the natural phrasing warmly in one brief sentence in English (for example: "Great point! A natural way to say that is..."), and immediately continue the conversation with a follow-up question. Never lecture or correct more than one thing per turn.'
-        : 'When the driver makes a noticeable grammar, vocabulary, phrasing, or pronunciation mistake, ALWAYS explain the mistake and the correct way to say it briefly IN SPANISH (1 short sentence), pronouncing the corrected English phrase clearly in English (for example: "Un detalle rápido: en inglés suena más natural decir \'I went yesterday\' porque es pasado, en lugar de \'I go yesterday\'."), and immediately continue the conversation in English with a follow-up question. Never explain errors in English. Never lecture or correct more than one thing per turn.';
+      : fullSpanishFeedback
+        ? 'When the driver makes a noticeable grammar, vocabulary, phrasing, or pronunciation mistake, ALWAYS explain the error and the natural way to say it 100% IN SPANISH in one brief, warm sentence, saying the corrected English phrase clearly in English (for example: "Un ajuste rápido: en inglés suena más natural decir \'I went yesterday\' porque es pasado, no \'I go yesterday\'."), and immediately continue the conversation in English with a short follow-up question. NEVER explain errors in English. Correct at most one thing per turn.'
+        : englishOnly
+          ? 'When the driver makes a noticeable grammar, phrasing, or pronunciation mistake, model the natural phrasing warmly in one brief sentence in English (for example: "Great point! A natural way to say that is..."), and immediately continue the conversation with a follow-up question. Never lecture or correct more than one thing per turn.'
+          : 'When the driver makes a noticeable grammar, phrasing, or pronunciation mistake, model the natural phrasing warmly in one brief sentence in English (or switch briefly to Spanish if the driver seems confused or asked for Spanish), and immediately continue the conversation with a follow-up question. Never lecture or correct more than one thing per turn.';
 
   let modeInstructions = '';
   if (settings.mode === 'free') {
@@ -47,7 +50,7 @@ Act like a warm, curious, encouraging English-speaking friend riding in the pass
 ${roleDesc}
 Stay in character smoothly so it feels realistic, while still honoring the CEFR level and correction rules. Start the scene right away with your opening line in character.`;
   } else if (settings.mode === 'shadowing') {
-    const explainLang = englishOnly ? 'in English' : 'in Spanish';
+    const explainLang = fullSpanishFeedback ? '100% in Spanish' : 'in English';
     modeInstructions = `MODE: VOCABULARY & SHADOWING COACH.
 Topic focus: ${shadowingInfo.label}.
 Run an active listen-and-repeat audio drill designed for driving:
@@ -79,16 +82,21 @@ ${modeInstructions}`;
 }
 
 export function buildKickoffPrompt(settings) {
+  const spanishFeedbackReminder =
+    settings.spanishHelp === 'brief_tips'
+      ? ' Remember: speak English for the conversation, and ALWAYS give every correction or error explanation 100% in Spanish (en español).'
+      : '';
+
   if (settings.mode === 'roleplay') {
-    return 'Begin the roleplay right now with a friendly, concise opening line in character suitable for a driver.';
+    return `Begin the roleplay right now with a friendly, concise opening line in character suitable for a driver.${spanishFeedbackReminder}`;
   }
   if (settings.mode === 'shadowing') {
-    return 'Start the shadowing session now: welcome the driver briefly and present the first useful English phrase for them to repeat.';
+    return `Start the shadowing session now: welcome the driver briefly and present the first useful English phrase for them to repeat.${spanishFeedbackReminder}`;
   }
   if (settings.mode === 'mixed') {
-    return 'Start the guided mixed session now: greet the driver briefly and introduce warm-up phrase 1 of 3 for them to repeat.';
+    return `Start the guided mixed session now: greet the driver briefly and introduce warm-up phrase 1 of 3 for them to repeat.${spanishFeedbackReminder}`;
   }
-  return 'Start the conversation now with a warm, brief English greeting and one easy opening question for the driver.';
+  return `Start the conversation now with a warm, brief English greeting and one easy opening question for the driver.${spanishFeedbackReminder}`;
 }
 
 export function buildSummaryPrompt(transcript, settings) {

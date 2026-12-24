@@ -188,12 +188,14 @@ export function formatTripDate(iso) {
 
 export function exportTripAsMarkdown(trip) {
   const r = trip.report || {};
+  const transcript = Array.isArray(trip.transcript) ? trip.transcript : [];
   const lines = [
     `# RoadTalk — Resumen de Viaje (${formatTripDate(trip.createdAt)})`,
     '',
     `- **Modo:** ${trip.modeLabel}`,
     `- **Nivel:** ${trip.level}`,
     `- **Duración:** ${formatDuration(trip.durationSec)}`,
+    `- **Mensajes registrados:** ${transcript.length}`,
     `- **Puntaje estimado:** ${r.overallScore ?? '—'}/100 (${r.levelEstimate || trip.level})`,
     '',
     '## Lo que hiciste bien',
@@ -203,17 +205,24 @@ export function exportTripAsMarkdown(trip) {
     r.summary || '',
     '',
     '## Correcciones clave',
-    ...(r.corrections || []).map(
-      (c) => `- **Dijiste:** "${c.original}" → **Mejor:** "${c.improved}" (${c.category || 'Mejora'}: ${c.explanation})`
-    ),
+    ...((r.corrections || []).length
+      ? r.corrections.map(
+          (c) => `- **Dijiste:** "${c.original}" → **Mejor:** "${c.improved}" (${c.category || 'Mejora'}: ${c.explanation})`
+        )
+      : ['- Sin correcciones registradas en este informe.']),
     '',
     '## Vocabulario nuevo',
-    ...(r.vocabulary || []).map(
-      (v) => `- **${v.term}** (${v.translation}): *${v.example}*`
-    ),
+    ...((r.vocabulary || []).length
+      ? r.vocabulary.map((v) => `- **${v.term}** (${v.translation}): *${v.example}*`)
+      : ['- Sin vocabulario nuevo registrado.']),
     '',
     '## Próximo reto',
     r.nextChallenge || '',
+    '',
+    '## Transcripción de la conversación',
+    ...(transcript.length
+      ? transcript.map((m) => `- **${m.role === 'user' ? 'Tú' : 'Coach'}:** ${m.text}`)
+      : ['_No se capturaron mensajes de texto en esta sesión._']),
   ];
 
   const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });

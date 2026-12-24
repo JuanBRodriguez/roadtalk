@@ -36,23 +36,26 @@ export class GeminiLiveEngine {
     this.cb.onStateChange?.('connecting', 'Conectando con Gemini Live...');
 
     // Start mic capture first so permission issues surface immediately
-    await this.audio.startCapture((pcmBuffer) => {
-      if (!this.isSetupDone || this.isPaused || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        return;
-      }
-      // In Car Speaker Mode (half-duplex), avoid sending speaker echo while AI talks
-      if (this.settings.carSpeakerMode && this.audio.isPlayingOutput()) {
-        return;
-      }
-      this._sendJson({
-        realtimeInput: {
-          audio: {
-            mimeType: 'audio/pcm;rate=16000',
-            data: arrayBufferToBase64(pcmBuffer),
+    await this.audio.startCapture(
+      (pcmBuffer) => {
+        if (!this.isSetupDone || this.isPaused || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        // In Car Speaker Mode (half-duplex), avoid sending speaker echo while AI talks
+        if (this.settings.carSpeakerMode && this.audio.isPlayingOutput()) {
+          return;
+        }
+        this._sendJson({
+          realtimeInput: {
+            audio: {
+              mimeType: 'audio/pcm;rate=16000',
+              data: arrayBufferToBase64(pcmBuffer),
+            },
           },
-        },
-      });
-    });
+        });
+      },
+      { noiseFilterLevel: this.settings.noiseFilterLevel }
+    );
 
     this.audio.onPlaybackStateChange = (playing) => {
       if (this.isPaused) return;
@@ -159,7 +162,7 @@ export class GeminiLiveEngine {
   }
 
   _handleServerMessage(msg) {
-    const sc = msg.serverContent;
+    const sc = msg.serverContent || msg.server_content;
     if (!sc) return;
 
     if (sc.interrupted) {
@@ -170,33 +173,45 @@ export class GeminiLiveEngine {
       }
     }
 
-    if (sc.inputTranscription?.text) {
-      const piece = sc.inputTranscription.text;
-      this.currentUserText = this._mergeTranscript(this.currentUserText, piece);
+    const inputTr = sc.inputTranscription || sc.input_transcription;
+    if (inputTr?.text) {
+      this.currentUserText = this._mergeTranscript(this.currentUserText, inputTr.text);
       this.cb.onCaption?.('user', this.currentUserText);
     }
-
-    if (sc.outputTranscription?.text) {
-      // User turn finished if AI started speaking
+    if (inputTr?.finished) {
       this._commitUserDraft();
-      const piece = sc.outputTranscription.text;
-      this.currentAiText = this._mergeTranscript(this.currentAiText, piece);
-      this.cb.onCaption?.('ai', this.currentAiText);
     }
 
-    if (sc.modelTurn?.parts) {
-      this._commitUserDraft();
-      for (const part of sc.modelTurn.parts) {
-        if (part.inlineData?.data && part.inlineData?.mimeType?.includes('audio/pcm')) {
-          this.audio.enqueuePcm24kBase64(part.inlineData.data);
-        } else if (part.text && !sc.outputTranscription?.text) {
+    const outputTr = sc.outputTranscription || sc.output_transcription;
+    if (outputTr?.text) {
+      if (!this.currentAiText) {
+        this._commitUserDraft();
+      }
+      this.currentAiText = this._mergeTranscript(this.currentAiText, outputTr.text);
+      this.cb.onCaption?.('ai', this.currentAiText);
+    }
+    if (outputTr?.finished) {
+      this._commitAiDraft();
+    }
+
+    const modelTurn = sc.modelTurn || sc.model_turn;
+    if (modelTurn?.parts) {
+      for (const part of modelTurn.parts) {
+        const inlineData = part.inlineData || part.inline_data;
+        const mimeType = inlineData?.mimeType || inlineData?.mime_type || '';
+        if (inlineData?.data && mimeType.includes('audio/pcm')) {
+          this.audio.enqueuePcm24kBase64(inlineData.data);
+        } else if (part.text && !part.thought && !outputTr?.text) {
+          if (!this.currentAiText) {
+            this._commitUserDraft();
+          }
           this.currentAiText = this._mergeTranscript(this.currentAiText, part.text);
           this.cb.onCaption?.('ai', this.currentAiText);
         }
       }
     }
 
-    if (sc.turnComplete) {
+    if (sc.turnComplete || sc.turn_complete || sc.generationComplete || sc.generation_complete) {
       this._commitUserDraft();
       this._commitAiDraft();
       if (!this.audio.isPlayingOutput() && !this.isPaused) {
