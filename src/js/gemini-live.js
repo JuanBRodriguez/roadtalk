@@ -54,7 +54,12 @@ export class GeminiLiveEngine {
           },
         });
       },
-      { noiseFilterLevel: this.settings.noiseFilterLevel }
+      {
+        noiseFilterLevel: this.settings.noiseFilterLevel,
+        voiceSensitivity: this.settings.voiceSensitivity,
+        echoCancellation: this.settings.echoCancellation,
+        calibratedGateThreshold: this.settings.calibratedGateThreshold,
+      }
     );
 
     this.audio.onPlaybackStateChange = (playing) => {

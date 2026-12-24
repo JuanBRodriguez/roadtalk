@@ -7,6 +7,8 @@ import {
   CORRECTION_STYLES,
   PACE_OPTIONS,
   NOISE_FILTER_OPTIONS,
+  VOICE_SENSITIVITY_OPTIONS,
+  AUDIO_PRESETS,
   ENGINE_OPTIONS,
   GEMINI_VOICES,
   DEFAULT_LIVE_MODELS,
@@ -33,6 +35,7 @@ import {
   formatTripDate,
   exportTripAsMarkdown,
 } from './drive-utils.js';
+import { measureAmbientNoise } from './audio-engine.js';
 import { GeminiLiveEngine } from './gemini-live.js';
 import { GeminiStandardEngine } from './gemini-standard.js';
 import { DemoCoachEngine } from './demo-engine.js';
@@ -60,6 +63,14 @@ export class RoadTalkApp {
     this.historyTab = 'trips'; // 'trips' | 'vocab'
     this.settingsOpen = false;
     this.settingsTestState = null; // { status: 'loading'|'ok'|'err', message }
+    this.calibrationOpen = false;
+    this.calibrationState = {
+      status: 'idle', // 'idle' | 'measuring' | 'done' | 'error'
+      progress: 0,
+      liveRms: 0,
+      result: null,
+      error: '',
+    };
 
     // Active drive session state
     this.engine = null;
@@ -115,14 +126,112 @@ export class RoadTalkApp {
     });
   }
 
+  applyAudioPreset(presetId, calibratedGateThreshold = null) {
+    const preset = AUDIO_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    this.settings = {
+      ...this.settings,
+      audioPreset: preset.id,
+      ...preset.values,
+      calibratedGateThreshold,
+    };
+    saveSettings(this.settings);
+    if (this.engine?.audio?.updateAudioConfig) {
+      this.engine.audio.updateAudioConfig({
+        noiseFilterLevel: this.settings.noiseFilterLevel,
+        voiceSensitivity: this.settings.voiceSensitivity,
+        calibratedGateThreshold: this.settings.calibratedGateThreshold,
+      });
+    }
+    this.render();
+  }
+
   updateSetting(key, value, rerender = true) {
-    this.settings = { ...this.settings, [key]: value };
+    const patch = { [key]: value };
+    const manualAudioKeys = [
+      'noiseFilterLevel',
+      'voiceSensitivity',
+      'echoCancellation',
+      'carSpeakerMode',
+    ];
+    if (manualAudioKeys.includes(key)) {
+      patch.audioPreset = 'custom';
+      if (key === 'noiseFilterLevel' || key === 'voiceSensitivity') {
+        patch.calibratedGateThreshold = null;
+      }
+    }
+    this.settings = { ...this.settings, ...patch };
     saveSettings(this.settings);
     if (key === 'theme') this._applyTheme();
-    if (key === 'noiseFilterLevel' && this.engine?.audio?.setNoiseFilterLevel) {
-      this.engine.audio.setNoiseFilterLevel(value);
+    if (
+      (key === 'noiseFilterLevel' || key === 'voiceSensitivity') &&
+      this.engine?.audio?.updateAudioConfig
+    ) {
+      this.engine.audio.updateAudioConfig({
+        noiseFilterLevel: this.settings.noiseFilterLevel,
+        voiceSensitivity: this.settings.voiceSensitivity,
+        calibratedGateThreshold: this.settings.calibratedGateThreshold,
+      });
     }
     if (rerender) this.render();
+  }
+
+  openCalibrationWizard() {
+    this.settingsOpen = false;
+    this.calibrationOpen = true;
+    this.calibrationState = {
+      status: 'idle',
+      progress: 0,
+      liveRms: 0,
+      result: null,
+      error: '',
+    };
+    this.render();
+  }
+
+  async runAudioCalibration() {
+    if (this.calibrationState.status === 'measuring') return;
+    this.calibrationState = {
+      status: 'measuring',
+      progress: 0,
+      liveRms: 0,
+      result: null,
+      error: '',
+    };
+    this.render();
+
+    try {
+      const result = await measureAmbientNoise(3000, ({ rms, progress }) => {
+        this.calibrationState.progress = progress;
+        this.calibrationState.liveRms = rms;
+        const fillEl = document.getElementById('cal-meter-fill');
+        const progEl = document.getElementById('cal-progress-text');
+        if (fillEl) {
+          const pct = Math.min(100, Math.round(rms * 2200));
+          fillEl.style.width = `${pct}%`;
+        }
+        if (progEl) {
+          const remaining = Math.max(0, Math.ceil((1 - progress) * 3));
+          progEl.textContent = `Midiendo ruido ambiente... ${remaining}s`;
+        }
+      });
+      this.calibrationState = {
+        status: 'done',
+        progress: 1,
+        liveRms: result.avgRms,
+        result,
+        error: '',
+      };
+    } catch (err) {
+      this.calibrationState = {
+        status: 'error',
+        progress: 0,
+        liveRms: 0,
+        result: null,
+        error: err?.message || 'No se pudo acceder al micrófono para calibrar.',
+      };
+    }
+    this.render();
   }
 
   getModeLabel(modeId = this.settings.mode) {
@@ -537,6 +646,7 @@ export class RoadTalkApp {
       </main>
       ${this.view === 'setup' ? this._renderStartDock() : ''}
       ${this.settingsOpen ? this._renderSettingsModal() : ''}
+      ${this.calibrationOpen ? this._renderCalibrationModal() : ''}
     `;
 
     this._bindGlobalEvents();
@@ -544,6 +654,7 @@ export class RoadTalkApp {
     if (this.view === 'history') this._bindHistoryEvents();
     if (this.view === 'summary') this._bindSummaryEvents();
     if (this.settingsOpen) this._bindSettingsEvents();
+    if (this.calibrationOpen) this._bindCalibrationEvents();
   }
 
   _renderTopBar() {
@@ -608,9 +719,10 @@ export class RoadTalkApp {
     const corrObj =
       CORRECTION_STYLES.find((c) => c.id === this.settings.correctionStyle) ||
       CORRECTION_STYLES[0];
-    const noiseObj =
-      NOISE_FILTER_OPTIONS.find((n) => n.id === this.settings.noiseFilterLevel) ||
-      NOISE_FILTER_OPTIONS[2];
+    const presetObj = AUDIO_PRESETS.find((p) => p.id === this.settings.audioPreset);
+    const audioHint = presetObj
+      ? `${presetObj.hint}${this.settings.calibratedGateThreshold ? ' (Calibrado a tu entorno).' : ''}`
+      : 'Ajuste manual activo (puedes modificar ruido, sensibilidad y eco en Configuración).';
 
     return `
       <section class="hero-header">
@@ -696,19 +808,19 @@ export class RoadTalkApp {
 
       <section class="section-block">
         <div class="section-label">
-          <span>Filtro de ruido ambiente</span>
-          <span class="section-hint">${esc(noiseObj.label)}</span>
+          <span>Entorno de audio${!presetObj ? ' · Personalizado' : ''}</span>
+          <button id="btn-open-calibration" class="link-inline" style="font-size:12px;">Calibrar (3 s)</button>
         </div>
-        <div class="segment-row cols-4">
-          ${NOISE_FILTER_OPTIONS.map(
-            (n) => `
-            <button class="segment-btn ${this.settings.noiseFilterLevel === n.id ? 'selected' : ''}" data-noise-filter="${n.id}">
-              ${esc(n.label)}
+        <div class="segment-row cols-3">
+          ${AUDIO_PRESETS.map(
+            (p) => `
+            <button class="segment-btn ${this.settings.audioPreset === p.id ? 'selected' : ''}" data-audio-preset="${p.id}">
+              ${esc(p.label)}
             </button>
           `
           ).join('')}
         </div>
-        <div class="field-help">${esc(noiseObj.hint)}</div>
+        <div class="field-help">${esc(audioHint)}</div>
       </section>
 
       <section class="section-block">
@@ -1263,22 +1375,65 @@ export class RoadTalkApp {
           </div>
 
           <div class="field-group">
-            <label class="field-label" for="select-noise-filter">Filtro de ruido ambiente (micrófono)</label>
-            <select id="select-noise-filter" class="select-input">
-              ${NOISE_FILTER_OPTIONS.map(
-                (n) =>
-                  `<option value="${esc(n.id)}" ${this.settings.noiseFilterLevel === n.id ? 'selected' : ''}>${esc(n.label)} — ${esc(n.hint)}</option>`
+            <label class="field-label">Ajuste rápido de audio</label>
+            <div class="segment-row cols-3">
+              ${AUDIO_PRESETS.map(
+                (p) => `
+                <button class="segment-btn ${this.settings.audioPreset === p.id ? 'selected' : ''}" data-settings-preset="${p.id}">
+                  ${esc(p.label)}
+                </button>
+              `
               ).join('')}
-            </select>
+            </div>
+            <button id="btn-settings-calibrate" class="btn-secondary" style="width:100%; height:42px; margin-top:8px;">
+              ${ICONS.mic}
+              <span>Asistente de calibración rápida (3 s)</span>
+            </button>
           </div>
 
-          <div class="toggle-row">
-            <div>
-              <div class="field-label">Modo altavoz del auto (anti-eco)</div>
-              <div class="field-help">Evita que el micrófono capte la voz de Gemini por el Bluetooth del coche. Toca el botón central si quieres interrumpir.</div>
+          <details class="advanced-audio-details" ${this.settings.audioPreset === 'custom' ? 'open' : ''}>
+            <summary>
+              <span>Audio avanzado (eco, ruido y sensibilidad)</span>
+              <span class="section-hint">${this.settings.audioPreset === 'custom' ? 'Personalizado' : 'Opcional'}</span>
+            </summary>
+            <div class="advanced-audio-body">
+              <div class="field-group">
+                <label class="field-label" for="select-noise-filter">Filtro de ruido ambiente</label>
+                <select id="select-noise-filter" class="select-input">
+                  ${NOISE_FILTER_OPTIONS.map(
+                    (n) =>
+                      `<option value="${esc(n.id)}" ${this.settings.noiseFilterLevel === n.id ? 'selected' : ''}>${esc(n.label)} — ${esc(n.hint)}</option>`
+                  ).join('')}
+                </select>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="select-voice-sensitivity">Sensibilidad de detección de voz</label>
+                <select id="select-voice-sensitivity" class="select-input">
+                  ${VOICE_SENSITIVITY_OPTIONS.map(
+                    (s) =>
+                      `<option value="${esc(s.id)}" ${this.settings.voiceSensitivity === s.id ? 'selected' : ''}>${esc(s.label)} — ${esc(s.hint)}</option>`
+                  ).join('')}
+                </select>
+              </div>
+
+              <div class="toggle-row">
+                <div>
+                  <div class="field-label">Cancelación de eco del micrófono</div>
+                  <div class="field-help">Reduce el eco de tu voz y del altavoz del auto. Mantener activo salvo con micrófonos externos dedicados.</div>
+                </div>
+                <button id="toggle-echo-cancel" class="switch ${this.settings.echoCancellation !== false ? 'on' : ''}" role="switch" aria-checked="${this.settings.echoCancellation !== false}"></button>
+              </div>
+
+              <div class="toggle-row">
+                <div>
+                  <div class="field-label">Modo altavoz del auto (anti-eco)</div>
+                  <div class="field-help">Pausa el micrófono mientras Gemini habla por el Bluetooth del coche. Desactívalo con auriculares para interrumpir libremente.</div>
+                </div>
+                <button id="toggle-car-speaker" class="switch ${this.settings.carSpeakerMode ? 'on' : ''}" role="switch" aria-checked="${this.settings.carSpeakerMode}"></button>
+              </div>
             </div>
-            <button id="toggle-car-speaker" class="switch ${this.settings.carSpeakerMode ? 'on' : ''}" role="switch" aria-checked="${this.settings.carSpeakerMode}"></button>
-          </div>
+          </details>
 
           <div class="toggle-row">
             <div>
@@ -1292,6 +1447,77 @@ export class RoadTalkApp {
             ${ICONS.check}
             <span>Guardar y listo</span>
           </button>
+        </div>
+      </div>
+    `;
+  }
+
+  _renderCalibrationModal() {
+    const st = this.calibrationState;
+    const recPreset = st.result
+      ? AUDIO_PRESETS.find((p) => p.id === st.result.recommendedPreset) || AUDIO_PRESETS[1]
+      : null;
+    const meterPct = Math.min(100, Math.round((st.liveRms || 0) * 2200));
+
+    return `
+      <div id="calibration-backdrop" class="modal-backdrop">
+        <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="calibration-title">
+          <div class="modal-header">
+            <h2 id="calibration-title">Calibración rápida de audio</h2>
+            <button id="btn-close-calibration" class="icon-btn" aria-label="Cerrar">${ICONS.close}</button>
+          </div>
+
+          <p style="margin:0; font-size:14px; color:var(--text-secondary); line-height:1.45;">
+            Quédate en silencio 3 segundos para medir el ruido real de tu entorno y ajustar automáticamente el filtro y la sensibilidad de voz.
+          </p>
+
+          <div class="field-group">
+            <div style="display:flex; justify-content:space-between; font-size:12.5px; color:var(--text-secondary); margin-bottom:6px;">
+              <span id="cal-progress-text">
+                ${
+                  st.status === 'measuring'
+                    ? 'Midiendo ruido ambiente... 3s'
+                    : st.status === 'done'
+                      ? 'Medición completada'
+                      : 'Nivel de micrófono'
+                }
+              </span>
+              <span>${st.status === 'done' ? 'Listo' : st.status === 'measuring' ? 'En curso' : '3 s'}</span>
+            </div>
+            <div class="calibration-meter">
+              <div id="cal-meter-fill" class="calibration-fill" style="width:${meterPct}%;"></div>
+            </div>
+          </div>
+
+          ${
+            st.status === 'error'
+              ? `<div class="test-result err">${esc(st.error)}</div>`
+              : ''
+          }
+
+          ${
+            st.status === 'done' && st.result && recPreset
+              ? `
+            <div class="calibration-result">
+              <div><strong>Ruido detectado:</strong> ${esc(st.result.noiseLabel)}</div>
+              <div><strong>Perfil recomendado:</strong> ${esc(recPreset.label)}</div>
+              <div style="color:var(--text-secondary); font-size:13px;">${esc(recPreset.hint)}</div>
+            </div>
+            <button id="btn-apply-calibration" class="btn-primary-drive" style="height:50px;">
+              ${ICONS.check}
+              <span>Aplicar "${esc(recPreset.label)}"</span>
+            </button>
+            <button id="btn-start-calibration" class="btn-secondary" style="width:100%; height:44px;">
+              <span>Medir de nuevo</span>
+            </button>
+          `
+              : `
+            <button id="btn-start-calibration" class="btn-primary-drive" style="height:52px;" ${st.status === 'measuring' ? 'disabled' : ''}>
+              ${ICONS.mic}
+              <span>${st.status === 'measuring' ? 'Midiendo silencio...' : 'Medir ruido ambiente (3 s)'}</span>
+            </button>
+          `
+          }
         </div>
       </div>
     `;
@@ -1360,10 +1586,11 @@ export class RoadTalkApp {
     this.root.querySelectorAll('[data-pace]').forEach((btn) => {
       btn.addEventListener('click', () => this.updateSetting('pace', btn.dataset.pace));
     });
-    this.root.querySelectorAll('[data-noise-filter]').forEach((btn) => {
-      btn.addEventListener('click', () =>
-        this.updateSetting('noiseFilterLevel', btn.dataset.noiseFilter)
-      );
+    this.root.querySelectorAll('[data-audio-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => this.applyAudioPreset(btn.dataset.audioPreset));
+    });
+    document.getElementById('btn-open-calibration')?.addEventListener('click', () => {
+      this.openCalibrationWizard();
     });
     this.root.querySelectorAll('[data-engine]').forEach((btn) => {
       btn.addEventListener('click', () => this.updateSetting('engine', btn.dataset.engine));
@@ -1531,8 +1758,20 @@ export class RoadTalkApp {
     document.getElementById('select-std-model')?.addEventListener('change', (e) => {
       this.updateSetting('standardModel', e.target.value, false);
     });
+    this.root.querySelectorAll('[data-settings-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => this.applyAudioPreset(btn.dataset.settingsPreset));
+    });
+    document.getElementById('btn-settings-calibrate')?.addEventListener('click', () => {
+      this.openCalibrationWizard();
+    });
     document.getElementById('select-noise-filter')?.addEventListener('change', (e) => {
-      this.updateSetting('noiseFilterLevel', e.target.value, false);
+      this.updateSetting('noiseFilterLevel', e.target.value);
+    });
+    document.getElementById('select-voice-sensitivity')?.addEventListener('change', (e) => {
+      this.updateSetting('voiceSensitivity', e.target.value);
+    });
+    document.getElementById('toggle-echo-cancel')?.addEventListener('click', () => {
+      this.updateSetting('echoCancellation', this.settings.echoCancellation === false);
     });
     document.getElementById('toggle-car-speaker')?.addEventListener('click', () => {
       this.updateSetting('carSpeakerMode', !this.settings.carSpeakerMode);
@@ -1576,6 +1815,28 @@ export class RoadTalkApp {
       if (keyInput) this.updateSetting('apiKey', keyInput.value.trim(), false);
       this.settingsOpen = false;
       this.render();
+    });
+  }
+
+  _bindCalibrationEvents() {
+    const close = () => {
+      if (this.calibrationState.status === 'measuring') return;
+      this.calibrationOpen = false;
+      this.render();
+    };
+
+    document.getElementById('btn-close-calibration')?.addEventListener('click', close);
+    document.getElementById('calibration-backdrop')?.addEventListener('click', (e) => {
+      if (e.target.id === 'calibration-backdrop') close();
+    });
+    document.getElementById('btn-start-calibration')?.addEventListener('click', () => {
+      this.runAudioCalibration();
+    });
+    document.getElementById('btn-apply-calibration')?.addEventListener('click', () => {
+      const res = this.calibrationState.result;
+      if (!res) return;
+      this.calibrationOpen = false;
+      this.applyAudioPreset(res.recommendedPreset, res.calibratedGateThreshold);
     });
   }
 }

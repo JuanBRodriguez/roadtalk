@@ -1,4 +1,4 @@
-import { NOISE_FILTER_OPTIONS } from './config.js';
+import { NOISE_FILTER_OPTIONS, VOICE_SENSITIVITY_OPTIONS } from './config.js';
 
 /**
  * Web Audio engine for Gemini Live API:
@@ -72,6 +72,114 @@ export function base64ToInt16Array(base64) {
   return new Int16Array(bytes.buffer);
 }
 
+/**
+ * Measures ambient microphone noise over a short window (default 3 seconds)
+ * and recommends the ideal RoadTalk audio preset and noise gate threshold.
+ */
+export async function measureAmbientNoise(durationMs = 3000, onSample = null) {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error('Tu navegador no permite acceso al micrófono (se requiere HTTPS).');
+  }
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      channelCount: 1,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+    video: false,
+  });
+
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AudioCtx();
+  if (ctx.state === 'suspended') {
+    await ctx.resume();
+  }
+
+  const source = ctx.createMediaStreamSource(stream);
+  const highpass = ctx.createBiquadFilter();
+  highpass.type = 'highpass';
+  highpass.frequency.value = 100;
+
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 1024;
+  const timeData = new Float32Array(analyser.fftSize);
+
+  source.connect(highpass);
+  highpass.connect(analyser);
+
+  const samples = [];
+  const start = performance.now();
+
+  try {
+    await new Promise((resolve) => {
+      const tick = () => {
+        const elapsed = performance.now() - start;
+        analyser.getFloatTimeDomainData(timeData);
+        let sumSq = 0;
+        for (let i = 0; i < timeData.length; i++) {
+          sumSq += timeData[i] * timeData[i];
+        }
+        const rms = Math.sqrt(sumSq / timeData.length);
+        // Ignore the very first 200ms while mic AGC settles
+        if (elapsed >= 200) {
+          samples.push(rms);
+        }
+        const progress = Math.min(1, elapsed / durationMs);
+        onSample?.({ rms, progress });
+
+        if (elapsed >= durationMs) {
+          resolve();
+        } else {
+          setTimeout(tick, 60);
+        }
+      };
+      tick();
+    });
+  } finally {
+    try {
+      source.disconnect();
+      highpass.disconnect();
+      analyser.disconnect();
+    } catch {}
+    stream.getTracks().forEach((t) => t.stop());
+    try {
+      await ctx.close();
+    } catch {}
+  }
+
+  const sorted = [...samples].sort((a, b) => a - b);
+  const avgRms = sorted.length
+    ? sorted.reduce((acc, v) => acc + v, 0) / sorted.length
+    : 0.012;
+  const p90Rms = sorted.length
+    ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9))]
+    : avgRms;
+
+  let recommendedPreset = 'car_city';
+  let noiseLabel = 'Moderado (ciudad / cabina normal)';
+  if (avgRms < 0.0085) {
+    recommendedPreset = 'headphones';
+    noiseLabel = 'Bajo (entorno silencioso)';
+  } else if (avgRms >= 0.023) {
+    recommendedPreset = 'car_highway';
+    noiseLabel = 'Alto (motor fuerte, ruta o viento)';
+  }
+
+  const calibratedGateThreshold = Number(
+    Math.min(0.055, Math.max(0.006, p90Rms * 1.45)).toFixed(4)
+  );
+
+  return {
+    avgRms,
+    p90Rms,
+    noiseLabel,
+    recommendedPreset,
+    calibratedGateThreshold,
+  };
+}
+
 export class AudioEngine {
   constructor() {
     this.captureCtx = null;
@@ -93,11 +201,31 @@ export class AudioEngine {
     this.onPlaybackStateChange = null;
     this._isPlaying = false;
     this.noiseFilterLevel = 'medium';
+    this.voiceSensitivity = 'balanced';
+    this.echoCancellation = true;
+    this.calibratedGateThreshold = null;
     this._gateHoldUntil = 0;
   }
 
   _getFilterPreset(level = this.noiseFilterLevel) {
     return NOISE_FILTER_OPTIONS.find((o) => o.id === level) || NOISE_FILTER_OPTIONS[2];
+  }
+
+  _getSensitivityPreset(level = this.voiceSensitivity) {
+    return VOICE_SENSITIVITY_OPTIONS.find((o) => o.id === level) || VOICE_SENSITIVITY_OPTIONS[1];
+  }
+
+  updateAudioConfig(cfg = {}) {
+    if (cfg.noiseFilterLevel !== undefined) {
+      this.noiseFilterLevel = cfg.noiseFilterLevel || 'medium';
+    }
+    if (cfg.voiceSensitivity !== undefined) {
+      this.voiceSensitivity = cfg.voiceSensitivity || 'balanced';
+    }
+    if (cfg.calibratedGateThreshold !== undefined) {
+      this.calibratedGateThreshold = cfg.calibratedGateThreshold;
+    }
+    this.setNoiseFilterLevel(this.noiseFilterLevel);
   }
 
   setNoiseFilterLevel(level) {
@@ -121,13 +249,26 @@ export class AudioEngine {
   }
 
   _applyNoiseGate(pcmBuffer, rms) {
-    const preset = this._getFilterPreset();
-    if (!preset.gateThreshold || preset.gateThreshold <= 0) {
+    const filterPreset = this._getFilterPreset();
+    const sensPreset = this._getSensitivityPreset();
+    const baseThreshold =
+      typeof this.calibratedGateThreshold === 'number' && this.calibratedGateThreshold > 0
+        ? this.calibratedGateThreshold
+        : filterPreset.gateThreshold;
+
+    if (!baseThreshold || baseThreshold <= 0) {
       return { buffer: pcmBuffer, gatedRms: rms };
     }
+
+    const effectiveThreshold = baseThreshold * (sensPreset.thresholdMultiplier || 1);
+    const effectiveHangover = Math.max(
+      260,
+      (filterPreset.hangoverMs || 450) + (sensPreset.hangoverOffsetMs || 0)
+    );
+
     const now = performance.now();
-    if (rms >= preset.gateThreshold) {
-      this._gateHoldUntil = now + (preset.hangoverMs || 450);
+    if (rms >= effectiveThreshold) {
+      this._gateHoldUntil = now + effectiveHangover;
       return { buffer: pcmBuffer, gatedRms: rms };
     }
     if (now <= this._gateHoldUntil) {
@@ -164,6 +305,10 @@ export class AudioEngine {
   async startCapture(onPcmChunk, options = {}) {
     this.onPcmChunk = onPcmChunk;
     this.noiseFilterLevel = options.noiseFilterLevel || this.noiseFilterLevel || 'medium';
+    this.voiceSensitivity = options.voiceSensitivity || this.voiceSensitivity || 'balanced';
+    this.echoCancellation = options.echoCancellation !== false;
+    this.calibratedGateThreshold =
+      typeof options.calibratedGateThreshold === 'number' ? options.calibratedGateThreshold : null;
     this._gateHoldUntil = 0;
     this.unlockAudioContexts();
 
@@ -174,7 +319,7 @@ export class AudioEngine {
     this.mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
-        echoCancellation: true,
+        echoCancellation: this.echoCancellation,
         noiseSuppression: true,
         autoGainControl: true,
       },

@@ -159,6 +159,66 @@ export const NOISE_FILTER_OPTIONS = [
   },
 ];
 
+export const VOICE_SENSITIVITY_OPTIONS = [
+  {
+    id: 'high',
+    label: 'Alta',
+    hint: 'Capta voz suave y pausas largas sin cortar; ideal con auriculares o silencio.',
+    thresholdMultiplier: 0.65,
+    hangoverOffsetMs: 140,
+  },
+  {
+    id: 'balanced',
+    label: 'Equilibrada',
+    hint: 'Balance natural entre sensibilidad de voz y rechazo de ruido.',
+    thresholdMultiplier: 1,
+    hangoverOffsetMs: 0,
+  },
+  {
+    id: 'low',
+    label: 'Baja',
+    hint: 'Ignora ruidos y voces lejanas; requiere hablar más claro y cerca.',
+    thresholdMultiplier: 1.45,
+    hangoverOffsetMs: -80,
+  },
+];
+
+export const AUDIO_PRESETS = [
+  {
+    id: 'headphones',
+    label: 'Auriculares',
+    hint: 'Silencio o auriculares: puedes interrumpir libremente con voz suave y baja filtración.',
+    values: {
+      noiseFilterLevel: 'low',
+      voiceSensitivity: 'high',
+      echoCancellation: true,
+      carSpeakerMode: false,
+    },
+  },
+  {
+    id: 'car_city',
+    label: 'Auto ciudad',
+    hint: 'Recomendado en ciudad: filtro medio de motor, protección anti-eco y sensibilidad equilibrada.',
+    values: {
+      noiseFilterLevel: 'medium',
+      voiceSensitivity: 'balanced',
+      echoCancellation: true,
+      carSpeakerMode: true,
+    },
+  },
+  {
+    id: 'car_highway',
+    label: 'Auto ruta',
+    hint: 'Autopista, viento o cabina ruidosa: filtro alto y detección enfocada en tu voz.',
+    values: {
+      noiseFilterLevel: 'high',
+      voiceSensitivity: 'low',
+      echoCancellation: true,
+      carSpeakerMode: true,
+    },
+  },
+];
+
 export const ENGINE_OPTIONS = [
   {
     id: 'live',
@@ -214,7 +274,11 @@ export const DEFAULT_SETTINGS = {
   spanishHelp: 'brief_tips',
   correctionStyle: 'gentle_live',
   pace: 'natural',
+  audioPreset: 'car_city', // 'headphones' | 'car_city' | 'car_highway' | 'custom'
   noiseFilterLevel: 'medium', // 'off' | 'low' | 'medium' | 'high'
+  voiceSensitivity: 'balanced', // 'high' | 'balanced' | 'low'
+  echoCancellation: true,
+  calibratedGateThreshold: null, // optional custom RMS threshold measured by calibration wizard
   carSpeakerMode: true, // Half-duplex echo protection for Bluetooth car audio
   autoFallbackToStandard: true,
   hideSubtitlesWhileDriving: false,
