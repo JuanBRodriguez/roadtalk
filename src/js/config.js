@@ -92,8 +92,8 @@ export const SHADOWING_TOPICS = [
 ];
 
 export const SPANISH_HELP_OPTIONS = [
-  { id: 'when_stuck', label: 'Si me trabo', hint: 'Habla inglés, pero explica breve en español si lo pides o te atascas.' },
-  { id: 'brief_tips', label: 'Tips breves', hint: 'Correcciones y aclaraciones cortas en español, conversación en inglés.' },
+  { id: 'when_stuck', label: 'Si me trabo', hint: 'Habla inglés; explica los errores en español y te ayuda si te trabas.' },
+  { id: 'brief_tips', label: 'Tips breves', hint: 'Conversación en inglés con todas las correcciones y tips breves en español.' },
   { id: 'english_only', label: '100% inglés', hint: 'Inmersión total en inglés; solo simplifica si no entiendes.' },
 ];
 
@@ -160,7 +160,7 @@ export const DEFAULT_SETTINGS = {
   customScenario: '',
   shadowingTopic: 'daily',
   freeTopic: '',
-  spanishHelp: 'when_stuck',
+  spanishHelp: 'brief_tips',
   correctionStyle: 'gentle_live',
   pace: 'natural',
   carSpeakerMode: true, // Half-duplex echo protection for Bluetooth car audio

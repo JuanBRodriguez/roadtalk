@@ -14,17 +14,20 @@ export function buildCoachSystemPrompt(settings) {
         ? 'Speak at a natural native conversational speed with authentic contractions and connected speech.'
         : 'Speak at a comfortable, clear, natural conversational speed.';
 
-  const spanishRule =
-    settings.spanishHelp === 'english_only'
-      ? 'Stay 100% in English at all times. If the driver struggles, simplify your English or rephrase patiently instead of switching to Spanish.'
-      : settings.spanishHelp === 'brief_tips'
-        ? 'Conduct the conversation in English, and whenever you give a quick grammar or vocabulary tip, give a very brief 1-sentence explanation in Spanish before returning immediately to English.'
-        : 'Speak primarily in English. Only switch briefly to Spanish if the driver explicitly asks in Spanish, asks "how do you say...", or seems genuinely stuck—then guide them right back into English.';
+  const englishOnly = settings.spanishHelp === 'english_only';
+
+  const spanishRule = englishOnly
+    ? 'Stay 100% in English at all times. If the driver struggles, simplify your English or rephrase patiently instead of switching to Spanish.'
+    : settings.spanishHelp === 'brief_tips'
+      ? 'Conduct the conversation in English, and ALWAYS give every error explanation, grammar correction, or vocabulary tip briefly in Spanish (1 concise sentence), quoting the corrected English phrase clearly in English before returning immediately to English.'
+      : 'Conduct the conversation in English, ALWAYS explain any English mistake or correction briefly in Spanish (1 concise sentence, quoting the natural English phrase clearly), and also switch briefly to Spanish if the driver asks in Spanish, asks "how do you say...", or seems stuck—then guide them right back into English.';
 
   const correctionRule =
     settings.correctionStyle === 'end_only'
       ? 'Do NOT interrupt the flow with grammar corrections during the drive unless a misunderstanding blocks communication. Focus on keeping the conversation engaging; errors will be reviewed after parking.'
-      : 'When the driver makes a noticeable grammar, phrasing, or pronunciation mistake, model the natural phrasing warmly in one brief sentence (for example: "Great point! A natural way to say that is..."), and immediately continue the conversation with a follow-up question. Never lecture or correct more than one thing per turn.';
+      : englishOnly
+        ? 'When the driver makes a noticeable grammar, phrasing, or pronunciation mistake, model the natural phrasing warmly in one brief sentence in English (for example: "Great point! A natural way to say that is..."), and immediately continue the conversation with a follow-up question. Never lecture or correct more than one thing per turn.'
+        : 'When the driver makes a noticeable grammar, vocabulary, phrasing, or pronunciation mistake, ALWAYS explain the mistake and the correct way to say it briefly IN SPANISH (1 short sentence), pronouncing the corrected English phrase clearly in English (for example: "Un detalle rápido: en inglés suena más natural decir \'I went yesterday\' porque es pasado, en lugar de \'I go yesterday\'."), and immediately continue the conversation in English with a follow-up question. Never explain errors in English. Never lecture or correct more than one thing per turn.';
 
   let modeInstructions = '';
   if (settings.mode === 'free') {
@@ -44,13 +47,14 @@ Act like a warm, curious, encouraging English-speaking friend riding in the pass
 ${roleDesc}
 Stay in character smoothly so it feels realistic, while still honoring the CEFR level and correction rules. Start the scene right away with your opening line in character.`;
   } else if (settings.mode === 'shadowing') {
+    const explainLang = englishOnly ? 'in English' : 'in Spanish';
     modeInstructions = `MODE: VOCABULARY & SHADOWING COACH.
 Topic focus: ${shadowingInfo.label}.
 Run an active listen-and-repeat audio drill designed for driving:
 1. Introduce ONE useful, practical English phrase or expression matched to CEFR ${levelInfo.id}.
-2. Briefly explain when to use it (1 short sentence).
-3. Say the phrase clearly and ask the driver to repeat it out loud ("Now repeat after me: ...").
-4. After they repeat it, give warm, concrete feedback on rhythm, stress, or clarity, optionally ask them to use it in a tiny 1-sentence example of their own, and move to the next phrase.`;
+2. Briefly explain when to use it ${explainLang} (1 short sentence).
+3. Say the phrase clearly in English and ask the driver to repeat it out loud ("Now repeat after me: ...").
+4. After they repeat it, give warm, concrete feedback on rhythm, stress, or pronunciation ${explainLang} (quoting the English sounds/words clearly), optionally ask them to use it in a tiny 1-sentence example of their own, and move to the next phrase.`;
   } else {
     modeInstructions = `MODE: GUIDED MIXED SESSION.
 Start with a 3-phrase warm-up: teach 3 super useful conversational phrases for CEFR ${levelInfo.id} one at a time (having the driver repeat each one). Once they repeat the 3 phrases, transition smoothly into a natural conversation where you encourage them to use those phrases.`;
