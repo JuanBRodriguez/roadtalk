@@ -233,3 +233,151 @@ export function exportTripAsMarkdown(trip) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const commaIdx = dataUrl.indexOf(',');
+      resolve(commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl);
+    };
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo seleccionado.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+/**
+ * Extracts job description text from a user-uploaded file.
+ * - .txt / .md / plain text: read directly offline.
+ * - .pdf or screenshot image (.png / .jpg / .webp): extracted via Gemini REST API.
+ */
+export async function extractJobDescriptionFromFile(file, settings) {
+  if (!file) throw new Error('No se seleccionó ningún archivo.');
+  const maxBytes = 8 * 1024 * 1024;
+  if (file.size > maxBytes) {
+    throw new Error('El archivo supera 8 MB. Usa un PDF más liviano, una captura o pega el texto.');
+  }
+
+  const nameLower = (file.name || '').toLowerCase();
+  const isPlainText =
+    file.type.startsWith('text/') ||
+    /\.(txt|md|markdown|json|csv|rtf)$/i.test(nameLower);
+
+  if (isPlainText) {
+    const raw = (await file.text()).trim();
+    if (!raw) throw new Error('El archivo de texto está vacío.');
+    const firstLine = raw.split(/\r?\n/).find((l) => l.trim().length > 2) || '';
+    return {
+      text: raw.slice(0, 12000),
+      suggestedTitle: firstLine.replace(/^#+\s*/, '').slice(0, 80),
+    };
+  }
+
+  const isPdfOrImage =
+    file.type === 'application/pdf' ||
+    file.type.startsWith('image/') ||
+    /\.(pdf|png|jpe?g|webp)$/i.test(nameLower);
+
+  if (!isPdfOrImage) {
+    throw new Error(
+      'Formato no soportado directamente. Sube un archivo .txt, .md, .pdf o captura (.png/.jpg), o pega el Job Description en el cuadro de texto.'
+    );
+  }
+
+  const apiKey = (settings?.apiKey || '').trim();
+  if (!apiKey) {
+    throw new Error(
+      'Para leer PDF o capturas automáticamente configura tu Gemini API Key en Ajustes (o sube un .txt / pega el texto abajo).'
+    );
+  }
+
+  const mimeType =
+    file.type ||
+    (nameLower.endsWith('.pdf')
+      ? 'application/pdf'
+      : nameLower.endsWith('.png')
+        ? 'image/png'
+        : nameLower.endsWith('.webp')
+          ? 'image/webp'
+          : 'image/jpeg');
+
+  const base64Data = await fileToBase64(file);
+  const candidateModels = Array.from(
+    new Set([
+      settings.standardModel,
+      ...(settings.discoveredStandardModels || []),
+      ...DEFAULT_STANDARD_MODELS,
+    ])
+  )
+    .filter(Boolean)
+    .map((m) => m.replace(/^models\//, ''));
+
+  let lastErr = '';
+  for (const modelId of candidateModels) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        modelId
+      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: 'Extract the complete job description text from this document or image cleanly in plain text (preserve role title, company, responsibilities, required skills, and nice-to-haves). Do not add commentary. Return only the extracted job description text.',
+                },
+                {
+                  inlineData: {
+                    mimeType,
+                    data: base64Data,
+                  },
+                },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens: 2048,
+          },
+        }),
+      });
+
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const errJson = await res.json();
+          detail = errJson?.error?.message || detail;
+        } catch {}
+        lastErr = `${modelId}: ${detail}`;
+        continue;
+      }
+
+      const data = await res.json();
+      const parts = data?.candidates?.[0]?.content?.parts || [];
+      const extracted = parts
+        .filter((p) => !p.thought && typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('')
+        .trim();
+
+      if (extracted) {
+        const firstLine = extracted.split(/\r?\n/).find((l) => l.trim().length > 2) || '';
+        return {
+          text: extracted.slice(0, 12000),
+          suggestedTitle: firstLine.replace(/^#+\s*/, '').slice(0, 80),
+        };
+      }
+      lastErr = `${modelId}: no se pudo extraer texto`;
+    } catch (err) {
+      lastErr = `${modelId}: ${err?.message || 'error de red'}`;
+    }
+  }
+
+  throw new Error(
+    `No se pudo extraer el texto del archivo (${lastErr || 'error desconocido'}). Puedes copiar y pegar el Job Description en el cuadro de texto.`
+  );
+}

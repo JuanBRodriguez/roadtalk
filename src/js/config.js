@@ -27,6 +27,37 @@ export const PRACTICE_MODES = [
     description: 'Calentamiento de 3 frases útiles y luego conversación aplicada.',
     icon: 'layers',
   },
+  {
+    id: 'interview',
+    title: 'Entrevista con Job Description',
+    shortTitle: 'Entrevista',
+    description: 'Carga o pega la descripción de un puesto y simula la entrevista real en inglés.',
+    icon: 'briefcase',
+    fullWidth: true,
+  },
+];
+
+export const INTERVIEW_FOCUS_OPTIONS = [
+  {
+    id: 'general',
+    label: 'Completa',
+    prompt: 'Run a balanced realistic interview covering introduction, role fit based on the job description, one behavioral question, and one role-specific challenge.',
+  },
+  {
+    id: 'hr_screening',
+    label: 'HR / Screening',
+    prompt: 'Act as a Recruiter doing an initial 15-minute phone screening: background overview, motivation for this exact role, key qualifications from the JD, and availability/expectations.',
+  },
+  {
+    id: 'behavioral',
+    label: 'Conductual (STAR)',
+    prompt: 'Focus on behavioral interview questions tied directly to the responsibilities in the JD, encouraging concise STAR answers (Situation, Task, Action, Result) and probing for impact.',
+  },
+  {
+    id: 'technical',
+    label: 'Técnica / Rol',
+    prompt: 'Focus on hands-on role-specific and technical scenario questions derived directly from the skills, tools, and responsibilities listed in the job description.',
+  },
 ];
 
 export const CEFR_LEVELS = [
@@ -271,6 +302,9 @@ export const DEFAULT_SETTINGS = {
   customScenario: '',
   shadowingTopic: 'daily',
   freeTopic: '',
+  interviewRoleTitle: '',
+  interviewJobDescription: '',
+  interviewFocus: 'general', // 'general' | 'hr_screening' | 'behavioral' | 'technical'
   spanishHelp: 'brief_tips',
   correctionStyle: 'gentle_live',
   pace: 'natural',

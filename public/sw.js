@@ -1,4 +1,4 @@
-const CACHE_NAME = 'roadtalk-shell-v4';
+const CACHE_NAME = 'roadtalk-shell-v5';
 const CORE_ASSETS = [
   './',
   './index.html',

@@ -1,4 +1,9 @@
-import { CEFR_LEVELS, ROLEPLAY_SCENARIOS, SHADOWING_TOPICS } from './config.js';
+import {
+  CEFR_LEVELS,
+  INTERVIEW_FOCUS_OPTIONS,
+  ROLEPLAY_SCENARIOS,
+  SHADOWING_TOPICS,
+} from './config.js';
 
 export function buildCoachSystemPrompt(settings) {
   const levelInfo = CEFR_LEVELS.find((l) => l.id === settings.level) || CEFR_LEVELS[2];
@@ -6,6 +11,9 @@ export function buildCoachSystemPrompt(settings) {
     ROLEPLAY_SCENARIOS.find((s) => s.id === settings.scenario) || ROLEPLAY_SCENARIOS[0];
   const shadowingInfo =
     SHADOWING_TOPICS.find((t) => t.id === settings.shadowingTopic) || SHADOWING_TOPICS[0];
+  const interviewFocusInfo =
+    INTERVIEW_FOCUS_OPTIONS.find((f) => f.id === settings.interviewFocus) ||
+    INTERVIEW_FOCUS_OPTIONS[0];
 
   const paceRule =
     settings.pace === 'slow'
@@ -33,7 +41,28 @@ export function buildCoachSystemPrompt(settings) {
           : 'When the driver makes a noticeable grammar, phrasing, or pronunciation mistake, model the natural phrasing warmly in one brief sentence in English (or switch briefly to Spanish if the driver seems confused or asked for Spanish), and immediately continue the conversation with a follow-up question. Never lecture or correct more than one thing per turn.';
 
   let modeInstructions = '';
-  if (settings.mode === 'free') {
+  if (settings.mode === 'interview') {
+    const roleTitle = (settings.interviewRoleTitle || '').trim();
+    const jdRaw = (settings.interviewJobDescription || '').trim();
+    const jdExcerpt = jdRaw ? jdRaw.slice(0, 6000) : '';
+
+    modeInstructions = `MODE: REALISTIC ENGLISH JOB INTERVIEW SIMULATOR.
+${roleTitle ? `Target Role / Company: ${roleTitle}` : ''}
+Interview Focus: ${interviewFocusInfo.label} — ${interviewFocusInfo.prompt}
+${
+  jdExcerpt
+    ? `JOB DESCRIPTION PROVIDED BY THE CANDIDATE:
+"""
+${jdExcerpt}
+"""
+INTERVIEW RULES:
+1. Act as a realistic, attentive, professional English-speaking interviewer hiring for THIS EXACT JOB DESCRIPTION.
+2. Tailor EVERY question and follow-up directly to the actual responsibilities, required skills, technologies, domain, and seniority described in the job description.
+3. Ask ONE clear, natural spoken interview question per turn. React briefly to the candidate's answer like a real interviewer (and apply the correction/feedback rule when helpful), then ask a sharp follow-up or move to the next relevant competency from the JD.
+4. Help the candidate practice strong, concise, high-impact English interview phrasing without breaking the realistic interview rhythm.`
+    : `No specific job description was uploaded yet. Act as a realistic English-speaking hiring manager conducting a professional job interview tailored to the candidate's background. Ask ONE clear interview question per turn, follow up naturally, and honor the correction/feedback rules.`
+}`;
+  } else if (settings.mode === 'free') {
     const topicNote = settings.freeTopic?.trim()
       ? `Start the conversation around the driver's chosen topic: "${settings.freeTopic.trim()}".`
       : 'Start by asking a light, engaging everyday question (like how their day is going, where they are headed, or an interesting topic) to get them talking immediately.';
@@ -87,6 +116,11 @@ export function buildKickoffPrompt(settings) {
       ? ' Remember: speak English for the conversation, and ALWAYS give every correction or error explanation 100% in Spanish (en español).'
       : '';
 
+  if (settings.mode === 'interview') {
+    const roleHint = (settings.interviewRoleTitle || '').trim();
+    const hasJd = Boolean((settings.interviewJobDescription || '').trim());
+    return `Start the English job interview right now in character as the interviewer: welcome the candidate briefly${roleHint ? ` for the ${roleHint} position` : hasJd ? ' referencing the exact role from the job description' : ''}, and ask your first concise opening interview question.${spanishFeedbackReminder}`;
+  }
   if (settings.mode === 'roleplay') {
     return `Begin the roleplay right now with a friendly, concise opening line in character suitable for a driver.${spanishFeedbackReminder}`;
   }
@@ -104,7 +138,12 @@ export function buildSummaryPrompt(transcript, settings) {
     .map((m) => `${m.role === 'user' ? 'DRIVER' : 'COACH'}: ${m.text}`)
     .join('\n');
 
-  return `Analiza la siguiente transcripción de una sesión de práctica de inglés hablada mientras el usuario manejaba (nivel objetivo: ${settings.level}, modo: ${settings.mode}).
+  const interviewContext =
+    settings.mode === 'interview' && (settings.interviewJobDescription || '').trim()
+      ? `\nCONTEXTO DE ENTREVISTA (Job Description objetivo${settings.interviewRoleTitle ? ` — ${settings.interviewRoleTitle}` : ''}):\n${settings.interviewJobDescription.trim().slice(0, 2500)}\nEvalúa además qué tan claras y convincentes fueron las respuestas en inglés para este puesto y sugiere vocabulario o frases profesionales de alto impacto para esta vacante.\n`
+      : '';
+
+  return `Analiza la siguiente transcripción de una sesión de práctica de inglés hablada mientras el usuario manejaba (nivel objetivo: ${settings.level}, modo: ${settings.mode}).${interviewContext}
 Devuelve EXCLUSIVAMENTE un objeto JSON válido (sin markdown, sin bloques de código) con esta estructura exacta:
 
 {

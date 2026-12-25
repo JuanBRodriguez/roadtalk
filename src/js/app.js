@@ -1,5 +1,6 @@
 import {
   PRACTICE_MODES,
+  INTERVIEW_FOCUS_OPTIONS,
   CEFR_LEVELS,
   ROLEPLAY_SCENARIOS,
   SHADOWING_TOPICS,
@@ -34,6 +35,7 @@ import {
   formatDuration,
   formatTripDate,
   exportTripAsMarkdown,
+  extractJobDescriptionFromFile,
 } from './drive-utils.js';
 import { measureAmbientNoise } from './audio-engine.js';
 import { GeminiLiveEngine } from './gemini-live.js';
@@ -63,6 +65,7 @@ export class RoadTalkApp {
     this.historyTab = 'trips'; // 'trips' | 'vocab'
     this.settingsOpen = false;
     this.settingsTestState = null; // { status: 'loading'|'ok'|'err', message }
+    this.jdUploadState = null; // { status: 'loading'|'ok'|'err', message }
     this.calibrationOpen = false;
     this.calibrationState = {
       status: 'idle', // 'idle' | 'measuring' | 'done' | 'error'
@@ -234,9 +237,45 @@ export class RoadTalkApp {
     this.render();
   }
 
+  async handleJdFileUpload(file) {
+    if (!file) return;
+    this.jdUploadState = {
+      status: 'loading',
+      message: `Leyendo "${file.name}"...`,
+    };
+    this.render();
+
+    try {
+      const { text, suggestedTitle } = await extractJobDescriptionFromFile(file, this.settings);
+      const patch = { interviewJobDescription: text };
+      if (!this.settings.interviewRoleTitle?.trim() && suggestedTitle) {
+        patch.interviewRoleTitle = suggestedTitle;
+      }
+      this.settings = { ...this.settings, ...patch };
+      saveSettings(this.settings);
+      this.jdUploadState = {
+        status: 'ok',
+        message: `Job Description cargado desde "${file.name}" (${text.length.toLocaleString('es-ES')} caracteres).`,
+      };
+    } catch (err) {
+      this.jdUploadState = {
+        status: 'err',
+        message: err?.message || 'No se pudo procesar el archivo.',
+      };
+    }
+    this.render();
+  }
+
   getModeLabel(modeId = this.settings.mode) {
     const m = PRACTICE_MODES.find((x) => x.id === modeId);
     if (!m) return 'Práctica';
+    if (modeId === 'interview') {
+      const role = (this.settings.interviewRoleTitle || '').trim();
+      if (role) return `Entrevista · ${role}`;
+      return (this.settings.interviewJobDescription || '').trim()
+        ? 'Entrevista laboral (JD)'
+        : 'Entrevista laboral';
+    }
     if (modeId === 'roleplay') {
       const sc = ROLEPLAY_SCENARIOS.find((s) => s.id === this.settings.scenario);
       return sc && sc.id !== 'custom' ? `Roleplay · ${sc.label}` : 'Roleplay personalizado';
@@ -737,7 +776,7 @@ export class RoadTalkApp {
         <div class="mode-grid">
           ${PRACTICE_MODES.map(
             (m) => `
-            <button class="mode-card ${this.settings.mode === m.id ? 'selected' : ''}" data-mode="${m.id}" id="mode-${m.id}">
+            <button class="mode-card ${this.settings.mode === m.id ? 'selected' : ''} ${m.fullWidth ? 'full-width' : ''}" data-mode="${m.id}" id="mode-${m.id}">
               <div class="mode-card-top">
                 <span class="mode-icon">${ICONS[m.icon]}</span>
               </div>
@@ -855,6 +894,74 @@ export class RoadTalkApp {
   }
 
   _renderModeSubPanel() {
+    if (this.settings.mode === 'interview') {
+      const jdText = this.settings.interviewJobDescription || '';
+      const jdLen = jdText.trim().length;
+      return `
+        <div class="sub-panel">
+          <div class="section-label">
+            <span>Puesto / Empresa (opcional)</span>
+            <span class="section-hint">Ayuda a abrir la entrevista</span>
+          </div>
+          <input
+            id="input-interview-role"
+            class="text-input"
+            type="text"
+            placeholder="Ej. Senior Frontend Engineer en Acme Corp"
+            value="${esc(this.settings.interviewRoleTitle)}"
+          />
+
+          <div class="section-label" style="margin-top:4px;">
+            <span>Tipo de entrevista</span>
+          </div>
+          <div class="chip-wrap">
+            ${INTERVIEW_FOCUS_OPTIONS.map(
+              (f) => `
+              <button class="choice-chip ${this.settings.interviewFocus === f.id ? 'selected' : ''}" data-interview-focus="${f.id}">
+                ${esc(f.label)}
+              </button>
+            `
+            ).join('')}
+          </div>
+
+          <div class="section-label" style="margin-top:4px;">
+            <span>Job Description</span>
+            <span id="jd-char-count" class="section-hint">${jdLen ? `${jdLen.toLocaleString('es-ES')} caracteres` : 'Pega o sube un archivo'}</span>
+          </div>
+
+          <div class="jd-upload-row">
+            <label class="jd-upload-btn" for="input-jd-file">
+              ${ICONS.upload}
+              <span>${this.jdUploadState?.status === 'loading' ? 'Extrayendo...' : 'Subir archivo (TXT, PDF o captura)'}</span>
+              <input
+                id="input-jd-file"
+                type="file"
+                accept=".txt,.md,.pdf,image/png,image/jpeg,image/webp,text/plain"
+                style="display:none;"
+              />
+            </label>
+            ${
+              jdLen
+                ? `<button id="btn-clear-jd" class="link-inline" style="font-size:12px;">Limpiar JD</button>`
+                : ''
+            }
+          </div>
+
+          ${
+            this.jdUploadState && this.jdUploadState.status !== 'loading'
+              ? `<div class="test-result ${this.jdUploadState.status}">${esc(this.jdUploadState.message)}</div>`
+              : ''
+          }
+
+          <textarea
+            id="input-interview-jd"
+            class="jd-textarea"
+            placeholder="Pega aquí la descripción del puesto (requisitos, responsabilidades, stack, experiencia)... Gemini adaptará todas las preguntas de la entrevista en inglés a esta vacante."
+          >${esc(jdText)}</textarea>
+        </div>
+      `;
+    }
+
     if (this.settings.mode === 'roleplay') {
       return `
         <div class="sub-panel">
@@ -912,8 +1019,12 @@ export class RoadTalkApp {
   _renderStartDock() {
     const label =
       this.settings.engine === 'demo'
-        ? 'Iniciar viaje (Modo Demo)'
-        : 'Iniciar viaje manos libres';
+        ? this.settings.mode === 'interview'
+          ? 'Iniciar entrevista (Modo Demo)'
+          : 'Iniciar viaje (Modo Demo)'
+        : this.settings.mode === 'interview'
+          ? 'Iniciar entrevista en inglés'
+          : 'Iniciar viaje manos libres';
     return `
       <div class="start-dock">
         <button id="btn-start-drive" class="btn-primary-drive">
@@ -1601,6 +1712,40 @@ export class RoadTalkApp {
     });
     document.getElementById('input-free-topic')?.addEventListener('input', (e) => {
       this.updateSetting('freeTopic', e.target.value, false);
+    });
+
+    this.root.querySelectorAll('[data-interview-focus]').forEach((btn) => {
+      btn.addEventListener('click', () =>
+        this.updateSetting('interviewFocus', btn.dataset.interviewFocus)
+      );
+    });
+    document.getElementById('input-interview-role')?.addEventListener('input', (e) => {
+      this.updateSetting('interviewRoleTitle', e.target.value, false);
+    });
+    document.getElementById('input-interview-jd')?.addEventListener('input', (e) => {
+      const val = e.target.value;
+      this.updateSetting('interviewJobDescription', val, false);
+      const countEl = document.getElementById('jd-char-count');
+      if (countEl) {
+        const len = val.trim().length;
+        countEl.textContent = len
+          ? `${len.toLocaleString('es-ES')} caracteres`
+          : 'Pega o sube un archivo';
+      }
+    });
+    document.getElementById('input-jd-file')?.addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (file) this.handleJdFileUpload(file);
+    });
+    document.getElementById('btn-clear-jd')?.addEventListener('click', () => {
+      this.jdUploadState = null;
+      this.settings = {
+        ...this.settings,
+        interviewJobDescription: '',
+        interviewRoleTitle: '',
+      };
+      saveSettings(this.settings);
+      this.render();
     });
 
     document.getElementById('btn-engine-settings')?.addEventListener('click', () => {

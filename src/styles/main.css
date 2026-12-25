@@ -481,9 +481,60 @@ svg {
 }
 
 .text-input:focus,
-.select-input:focus {
+.select-input:focus,
+.jd-textarea:focus {
   border-color: var(--accent);
   outline: none;
+}
+
+.mode-card.full-width {
+  grid-column: 1 / -1;
+}
+
+.jd-textarea {
+  width: 100%;
+  min-height: 118px;
+  max-height: 240px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  line-height: 1.45;
+  resize: vertical;
+  transition: border-color 0.15s ease;
+}
+
+.jd-textarea::placeholder {
+  color: var(--text-muted);
+}
+
+.jd-upload-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.jd-upload-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.jd-upload-btn:hover {
+  border-color: var(--accent);
 }
 
 /* CEFR Level Strip */

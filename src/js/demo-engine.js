@@ -25,6 +25,12 @@ const DEMO_SCRIPTS = {
     "Awesome! Now let's chat for real: what's something new at work or in life that you're trying to get the hang of lately?",
     "I love that! You used the expression naturally. Keep going—what's been the most rewarding part of it?",
   ],
+  interview: [
+    "Thanks for taking the time to interview with us today! Based on the role, could you briefly walk me through your most relevant recent experience?",
+    "Great example! Un tip rápido: para sonar más impactante puedes decir 'I led the initiative end to end'. Tell me about a tough challenge you solved in that role.",
+    "That's very clear. How do you prioritize when deadlines are tight and requirements change at the last minute?",
+    "Solid answer! Before we wrap up, what excites you most about this position and what questions do you have for me?",
+  ],
 };
 
 /**
